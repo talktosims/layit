@@ -2887,17 +2887,16 @@ function autoPopulatePerimeterRect() {
     ];
     perimeterState.closed = true;
 
-    // Create segments with existing measurements
+    // Edge lengths come from the current project. A saved polygon (after the user edits a side)
+    // uses the outline the layout draws. Otherwise use the same top / right / bottom / left
+    // reading this tab has always shown, including a shorter bottom or right (negative variance).
+    var edgeLens = quadEdgeLengths();
     perimeterState.segments = [
-        { p1: perimeterState.points[0], p2: perimeterState.points[1], length: C.wall.tW, measured: true },  // top
-        { p1: perimeterState.points[1], p2: perimeterState.points[2], length: C.wall.lH, measured: true },  // right
-        { p1: perimeterState.points[2], p2: perimeterState.points[3], length: C.wall.tW, measured: true },  // bottom (use tW, could differ with bV)
-        { p1: perimeterState.points[3], p2: perimeterState.points[0], length: C.wall.lH, measured: true }   // left
+        { p1: perimeterState.points[0], p2: perimeterState.points[1], length: edgeLens[0], measured: true },
+        { p1: perimeterState.points[1], p2: perimeterState.points[2], length: edgeLens[1], measured: true },
+        { p1: perimeterState.points[2], p2: perimeterState.points[3], length: edgeLens[2], measured: true },
+        { p1: perimeterState.points[3], p2: perimeterState.points[0], length: edgeLens[3], measured: true }
     ];
-
-    // If out-of-square, adjust bottom and right
-    if (C.wall.bV > 0) perimeterState.segments[2].length = C.wall.tW + C.wall.bV;
-    if (C.wall.rV > 0) perimeterState.segments[1].length = C.wall.lH + C.wall.rV;
 
     // Make canvas non-interactive (closed shape)
     perimeterState.canvas.style.pointerEvents = 'none';
@@ -2915,6 +2914,67 @@ function autoPopulatePerimeterRect() {
 
     // Position overlay inputs after a tick (canvas needs to render first)
     setTimeout(positionSegmentOverlayInputs, 100);
+    rememberPerimeterKey();
+}
+
+// Lengths for the four wall-tab edges: top, right, bottom, left.
+function quadEdgeLengths() {
+    var tW = (C.wall && C.wall.tW) || 0;
+    var lH = (C.wall && C.wall.lH) || 0;
+    var rV = (C.wall && C.wall.rV) || 0;
+    var bV = (C.wall && C.wall.bV) || 0;
+    if (C.polygon && C.polygon.length >= 3 && typeof screenWallInches === 'function') {
+        var poly = screenWallInches().polygonDown;
+        if (poly && poly.length >= 3) {
+            var edges = [];
+            for (var i = 0; i < poly.length; i++) {
+                var a = poly[i], b = poly[(i + 1) % poly.length];
+                var dx = b[0] - a[0], dy = b[1] - a[1];
+                edges.push({ len: Math.sqrt(dx * dx + dy * dy), mx: (a[0] + b[0]) / 2, my: (a[1] + b[1]) / 2, horiz: Math.abs(dx) >= Math.abs(dy) });
+            }
+            function pick(horiz, preferSmaller) {
+                var best = null;
+                for (var k = 0; k < edges.length; k++) {
+                    var e = edges[k];
+                    if (e.horiz !== horiz) continue;
+                    if (!best) { best = e; continue; }
+                    var coord = horiz ? e.my : e.mx;
+                    var bestCoord = horiz ? best.my : best.mx;
+                    if (preferSmaller ? coord < bestCoord : coord > bestCoord) best = e;
+                }
+                return best ? best.len : 0;
+            }
+            var top = pick(true, true), right = pick(false, false), bottom = pick(true, false), left = pick(false, true);
+            if (top > 0 && right > 0 && bottom > 0 && left > 0) return [top, right, bottom, left];
+        }
+    }
+    return [tW, lH + rV, tW + bV, lH];
+}
+
+var _perimeterWallKey = null;
+function rememberPerimeterKey() {
+    try { _perimeterWallKey = JSON.stringify({ w: C.wall, p: C.polygon || null }); } catch (e) {}
+}
+
+function focusInside(selector) {
+    var a = document.activeElement;
+    return !!(a && a.closest && a.closest(selector));
+}
+
+// Rebuild the wall-tab edges when the project wall changes (link, restore, import, edit on another tab).
+// Leave them alone while a measurement is being typed, so the field is not recreated mid-keystroke.
+function refreshPerimeterFromState() {
+    if (!perimeterState || !perimeterState.canvas) return;
+    if (!(C.wall && C.wall.tW > 0 && C.wall.lH > 0)) return;
+    var key = '';
+    try { key = JSON.stringify({ w: C.wall, p: C.polygon || null }); } catch (e) { return; }
+    if (key === _perimeterWallKey && perimeterState.closed && perimeterState.segments && perimeterState.segments.length) return;
+    if (focusInside('#segmentOverlayInputs') || focusInside('#wallSegmentsList')) return;
+    perimeterState.points = [];
+    perimeterState.closed = false;
+    perimeterState.segments = [];
+    perimeterState.selectedSegment = null;
+    autoPopulatePerimeterRect();
 }
 
 // Set perimeter mode (wall or floor)
@@ -3535,6 +3595,7 @@ function applyPerimeter(silent) {
     C.wall.bV = 0;
     
     markUnsaved();
+    rememberPerimeterKey();
     draw();
 
     if (!silent) {
@@ -13460,6 +13521,8 @@ function autoSaveState() {
             cutTileStates: getPersistableCutTileStates(),
             patternLocked: patternLocked,
             savedPatternPosition: savedPatternPosition ? JSON.parse(JSON.stringify(savedPatternPosition)) : null,
+            currentProjectId: currentProjectId || null,
+            projName: (document.getElementById('projName') && document.getElementById('projName').value) || '',
             timestamp: Date.now()
         };
         layitStore.setItem('layit_autosave', JSON.stringify(state));
@@ -13489,7 +13552,12 @@ function autoRestoreState() {
             cutTileStates = state.cutTileStates || {};
             savedPatternPosition = state.savedPatternPosition || null;
             patternLocked = !!state.patternLocked;
-            
+            if (state.currentProjectId) currentProjectId = state.currentProjectId;
+            if (state.projName) {
+                var restoredName = document.getElementById('projName');
+                if (restoredName && !restoredName.value) restoredName.value = state.projName;
+            }
+
             // Update form fields to match restored state
             if (document.getElementById('quickWidth')) {
                 setLengthInputValue('quickWidth', C.wall.tW || '');
@@ -13537,6 +13605,7 @@ function autoRestoreState() {
 var originalDraw = draw;
 draw = function() {
     originalDraw();
+    if (typeof syncEditorsFromState === 'function') syncEditorsFromState();
     autoSaveState();
 };
 
@@ -13708,19 +13777,129 @@ initTileDb();
 loadCompanyBranding();
 
 // Try to restore last session first
+// One pass that writes every tab's inputs from C. Called after draw (and after a load)
+// so Wall, Tile, Cutouts, Calc, and Files stay on the same project as the Layout tab.
+var _editorSyncKey = '';
+var _syncDepth = 0;
+var _syncedShape = '';
+var _syncedProjectId;
+
+function setSelectIfPresent(id, value) {
+    var el = document.getElementById(id);
+    if (!el || value === undefined || value === null) return;
+    var s = String(value);
+    for (var i = 0; i < el.options.length; i++) {
+        if (el.options[i].value === s) { el.value = s; return; }
+    }
+}
+
+function syncProjectNameFromState() {
+    var el = document.getElementById('projName');
+    if (!el || document.activeElement === el) return;
+    var id = currentProjectId || '';
+    var name = '';
+    if (currentProjectId) {
+        var projects = getProjects();
+        if (projects[currentProjectId] && projects[currentProjectId].name) name = projects[currentProjectId].name;
+    }
+    if (!name && typeof layitLinkState !== 'undefined' && layitLinkState && layitLinkState.name) name = layitLinkState.name;
+    if (!name) return;
+    if (el.value && id === _syncedProjectId) return;
+    el.value = name;
+    _syncedProjectId = id;
+}
+
 function syncEditorsFromState() {
-    var shapeEl = document.getElementById('tileShape');
-    if (!shapeEl || !C || !C.tile) return;
-    shapeEl.value = C.tile.sh || 'hexagon';
-    setLengthInputValue('tileW', C.tile.w || '');
-    setLengthInputValue('tileH', C.tile.h || '');
-    var groutEl = document.getElementById('grout');
-    if (groutEl && C.tile.gr) groutEl.value = String(C.tile.gr);
-    var pat = document.getElementById('tilePattern');
-    if (pat) pat.value = (C.tile.pattern === 0 || C.tile.pattern) ? String(C.tile.pattern) : '0';
-    onShape();
-    var orient = document.getElementById('tileOrient');
-    if (orient && C.tile.or) orient.value = C.tile.or;
+    if (_syncDepth) return;
+    if (typeof C === 'undefined' || !C || !C.wall || !C.tile) return;
+    _syncDepth = 1;
+    try {
+        var ready = C.wall.lH > 0 && C.wall.tW > 0 && C.tile.w > 0 && C.tile.h > 0;
+        if (!ready) {
+            full = 0;
+            part = 0;
+            var fc0 = document.getElementById('fullCount');
+            var cc0 = document.getElementById('cutCount');
+            if (fc0) fc0.textContent = '0';
+            if (cc0) cc0.textContent = '0';
+        }
+        if (typeof updateTileCount === 'function') updateTileCount();
+        if (typeof updateJobCost === 'function') {
+            var jobEl = document.getElementById('jobCostResult');
+            if (jobEl && jobEl.style.display !== 'none') updateJobCost();
+        }
+
+        var key = '';
+        try {
+            key = JSON.stringify({
+                wall: C.wall,
+                poly: C.polygon || null,
+                tile: C.tile,
+                voids: C.voids || [],
+                id: currentProjectId || '',
+                name: (typeof layitLinkState !== 'undefined' && layitLinkState && layitLinkState.name) || ''
+            });
+        } catch (e) { return; }
+        if (key === _editorSyncKey) return;
+        _editorSyncKey = key;
+
+        var fresh = !(Number(C.wall.tW) || Number(C.wall.lH) || Number(C.tile.w) || Number(C.tile.h));
+        if (fresh) {
+            ['leftH', 'rightVar', 'topW', 'botVar', 'quickWidth', 'quickHeight'].forEach(function(id) {
+                var el = document.getElementById(id);
+                if (el) el.value = '';
+            });
+        } else {
+            setLengthInputValue('leftH', C.wall.lH || 0);
+            setLengthInputValue('rightVar', C.wall.rV || 0);
+            setLengthInputValue('topW', C.wall.tW || 0);
+            setLengthInputValue('botVar', C.wall.bV || 0);
+            setLengthInputValue('quickWidth', C.wall.tW || 0);
+            setLengthInputValue('quickHeight', C.wall.lH || 0);
+        }
+
+        if (!focusInside('#tile')) {
+            var shapeEl = document.getElementById('tileShape');
+            if (shapeEl) {
+                var nextShape = C.tile.sh || 'hexagon';
+                if (shapeEl.value !== nextShape) shapeEl.value = nextShape;
+                if (_syncedShape !== nextShape) {
+                    onShape();
+                    _syncedShape = nextShape;
+                }
+                setSelectIfPresent('tileOrient', C.tile.or || 'pointy');
+                if (C.tile.pattern === 0 || C.tile.pattern) setSelectIfPresent('tilePattern', C.tile.pattern);
+                var nom = document.getElementById('nominalMode');
+                if (fresh) {
+                    var twEl = document.getElementById('tileW');
+                    var thEl = document.getElementById('tileH');
+                    if (twEl) twEl.value = '';
+                    if (thEl) thEl.value = '';
+                } else if (!nom || !nom.checked) {
+                    setLengthInputValue('tileW', C.tile.w);
+                    setLengthInputValue('tileH', C.tile.h);
+                }
+                if (C.tile.gr || C.tile.gr === 0) setSelectIfPresent('grout', C.tile.gr);
+                if (C.tile.sh === 'mosaic' && C.tile.subShape) {
+                    setSelectIfPresent('subShape', C.tile.subShape);
+                    setLengthInputValue('subW', C.tile.subW || 1);
+                    setLengthInputValue('subH', C.tile.subH || 1);
+                    if (C.tile.subGr || C.tile.subGr === 0) setSelectIfPresent('subGr', C.tile.subGr);
+                    var mf = document.getElementById('mosaicFields');
+                    if (mf) mf.style.display = 'block';
+                    onSubShapeChange();
+                }
+                onNominalToggle();
+                refreshMosaicFriendlyFields();
+            }
+        }
+
+        syncProjectNameFromState();
+        if (typeof updateVoidList === 'function') updateVoidList();
+        if (typeof refreshPerimeterFromState === 'function') refreshPerimeterFromState();
+    } finally {
+        _syncDepth = 0;
+    }
 }
 
 var restored = autoRestoreState();
@@ -14629,22 +14808,10 @@ function layitLinkBuild(spec) {
 
 function layitLinkSyncEditors() {
     document.getElementById('projName').value = layitLinkState.name;
-    setLengthInputValue('quickWidth', C.wall.tW);
-    setLengthInputValue('quickHeight', C.wall.lH);
-    setLengthInputValue('leftH', C.wall.lH);
-    setLengthInputValue('rightVar', C.wall.rV);
-    setLengthInputValue('topW', C.wall.tW);
-    setLengthInputValue('botVar', C.wall.bV);
-    document.getElementById('tileShape').value = C.tile.sh;
-    document.getElementById('tileOrient').value = C.tile.or;
-    document.getElementById('tilePattern').value = String(C.tile.pattern || 0);
-    setLengthInputValue('tileW', C.tile.w);
-    setLengthInputValue('tileH', C.tile.h);
-    document.getElementById('grout').value = String(C.tile.gr);
     document.getElementById('tilePreset').value = 'custom';
     document.getElementById('nominalMode').checked = false;
-    onNominalToggle();
-    onShape();
+    _editorSyncKey = '';
+    syncEditorsFromState();
 }
 
 var layitLinkState = { name: '' };
