@@ -1695,6 +1695,7 @@
         </div>
         <button id="restoreBtn" class="btn-primary" onclick="restorePattern()" style="display:none;margin-bottom:10px;background:#ff9800;">⚠️ Restore Saved Pattern Position</button>
         <div id="canvasContainer"><canvas id="canvas"></canvas></div>
+        <div id="proLayoutNote" style="display:none;margin:10px 4px;padding:10px 12px;border-radius:10px;background:rgba(127,127,127,0.12);font-size:12.5px;line-height:1.45;white-space:pre-line;text-align:left;"></div>
     </div>
 
     <div id="wall" class="panel">
@@ -11099,7 +11100,46 @@ function runOptimizeNow(mode) {
     }, 50);
 }
 
+// "Pro" optimizer (see LayItPro): wall/niche-aware layout with sliver avoidance. Used by the Optimize button
+// whenever the tile (rectangle, square, hexagon) and the wall (convex) are supported; otherwise the earlier
+// shift search (doOptimizeShift) runs.
+var layitProState = { visible: 'bottom' };
+
+function layitProShowNote(res, text) {
+    var el = document.getElementById('proLayoutNote');
+    if (!el) return;
+    if (text) { el.textContent = 'Layout notes\n' + text; el.style.display = 'block'; return; }
+    if (!res || !res.applicable || !window.LayItPro) { el.style.display = 'none'; el.textContent = ''; return; }
+    var sm = LayItPro.summarize(res, {});
+    el.textContent = 'Layout notes\n' + sm.lines.filter(function(l) { return l.indexOf('Pattern start') !== 0; }).join('\n');
+    el.style.display = 'block';
+}
+
+function layitProRun(start) {
+    if (!window.LayItPro) return false;
+    var input = { wall: C.wall, polygon: C.polygon, voids: C.voids, tile: C.tile };
+    var ok = LayItPro.applicable(input);
+    if (!ok.ok) { layitProShowNote(null); return false; }
+    var res;
+    try {
+        res = start ? LayItPro.planAt(input, start.x, start.y, { visible: layitProState.visible })
+                    : LayItPro.optimize(input, { visible: layitProState.visible });
+    } catch (e) { return false; }
+    if (!res || !res.applicable) { layitProShowNote(null); return false; }
+    C.view.oxInches = res.best.ox;
+    C.view.oyInches = res.best.oy;
+    layitProShowNote(res);
+    return res;
+}
+
 function doOptimize() {
+    var res = layitProRun();
+    if (!res) { doOptimizeShift(); return; }
+    draw();
+    showToast('Optimized: ' + res.best.full + ' full, ' + res.best.cut + ' cut' + (res.best.slivers ? ' (' + res.best.slivers + ' narrow piece' + (res.best.slivers > 1 ? 's' : '') + ' left)' : ', no narrow pieces'), 2500);
+}
+
+function doOptimizeShift() {
     var best = { score: -Infinity, x: 0, y: 0 };
     var tileW = C.tile.w;
     var tileH = C.tile.h;
@@ -13902,6 +13942,482 @@ function restartOnboarding() {
 // server. Format: https://talktosims.github.io/layit/#layout=<base64url(UTF-8 JSON)>. See LAYOUT-SPEC.md.
 var LAYIT_LINK_SHAPES = ['rectangle', 'square', 'hexagon', 'herringbone', 'fishscale'];
 
+/* ===== LayIt pro optimizer ===== */
+/* LayIt pro layout optimizer. Pure functions, no DOM. Works in the browser (global LayItPro) and Node (require).
+ * Geometry matches the app: lengths in inches, wall coordinates are y-down with the wall's top-left at (0,0),
+ * tile centers sit at (ox + col*colPitch + dx, oy + row*rowPitch + dy), cutouts are measured from the bottom-left.
+ */
+(function (root) {
+  'use strict';
+  var EPS = 1e-9;
+  var TOL = 0.2; // pieces thinner than this are treated as flush (absorbed by the grout or caulk line)
+
+  // ---------- formatting ----------
+  function fmtIn(x) {
+    var neg = x < 0; x = Math.abs(x);
+    var sixteenths = Math.round(x * 16);
+    var whole = Math.floor(sixteenths / 16), rem = sixteenths % 16;
+    var f = '';
+    if (rem) { var a = rem, b = 16; while (a % 2 === 0) { a /= 2; b /= 2; } f = a + '/' + b; }
+    var s = whole ? (f ? whole + ' ' + f : String(whole)) : (f || '0');
+    return (neg ? '-' : '') + s + '"';
+  }
+
+  // ---------- polygon helpers ----------
+  function area(p) {
+    var a = 0;
+    for (var i = 0, n = p.length; i < n; i++) { var q = p[(i + 1) % n]; a += p[i][0] * q[1] - q[0] * p[i][1]; }
+    return Math.abs(a) / 2;
+  }
+  function clipHalf(poly, a, b, c) { // keep a*x + b*y <= c
+    var out = [], n = poly.length;
+    if (!n) return out;
+    for (var i = 0; i < n; i++) {
+      var P = poly[i], Q = poly[(i + 1) % n];
+      var dp = a * P[0] + b * P[1] - c, dq = a * Q[0] + b * Q[1] - c;
+      if (dp <= 0) out.push(P);
+      if ((dp < 0 && dq > 0) || (dp > 0 && dq < 0)) {
+        var t = dp / (dp - dq);
+        out.push([P[0] + t * (Q[0] - P[0]), P[1] + t * (Q[1] - P[1])]);
+      }
+    }
+    return out;
+  }
+  function minWidth(poly) { // convex polygon: min over edge normals of the extent along the normal
+    var n = poly.length, best = Infinity;
+    if (n < 3) return 0;
+    for (var i = 0; i < n; i++) {
+      var P = poly[i], Q = poly[(i + 1) % n];
+      var dx = Q[0] - P[0], dy = Q[1] - P[1], len = Math.sqrt(dx * dx + dy * dy);
+      if (len < 1e-9) continue;
+      var nx = dy / len, ny = -dx / len, lo = Infinity, hi = -Infinity;
+      for (var j = 0; j < n; j++) { var d = nx * poly[j][0] + ny * poly[j][1]; if (d < lo) lo = d; if (d > hi) hi = d; }
+      if (hi - lo < best) best = hi - lo;
+    }
+    return best === Infinity ? 0 : best;
+  }
+  function bbox(poly) {
+    var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (var i = 0; i < poly.length; i++) { var p = poly[i]; if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
+    return { x0: x0, y0: y0, x1: x1, y1: y1 };
+  }
+  function insideConvex(planes, x, y) {
+    for (var i = 0; i < planes.length; i++) if (planes[i].nx * x + planes[i].ny * y > planes[i].c + 1e-9) return false;
+    return true;
+  }
+
+  // ---------- model (mirrors the app) ----------
+  function wallDownFromC(C) {
+    if (C.polygon && C.polygon.length >= 3) {
+      var h = C.wall.lH;
+      return C.polygon.map(function (p) { return [p.x, h - p.y]; });
+    }
+    var lH = C.wall.lH || 0, tW = C.wall.tW || 0, rV = C.wall.rV || 0, bV = C.wall.bV || 0;
+    return [[0, lH], [tW, lH + rV], [tW + bV, 0], [0, 0]];
+  }
+  function tileModel(t) {
+    var sh = t.sh, g = t.gr || 0, tw = t.w, th = t.h, rel, colP, rowP, stag;
+    if (sh === 'hexagon') {
+      if (t.or === 'flat') {
+        var w = th, h = tw;
+        rel = [[-w / 4, -h / 2], [w / 4, -h / 2], [w / 2, 0], [w / 4, h / 2], [-w / 4, h / 2], [-w / 2, 0]];
+        colP = th * 0.75 + g; rowP = tw + g; stag = 'col-y';
+      } else {
+        rel = [[0, -th / 2], [tw / 2, -th / 4], [tw / 2, th / 4], [0, th / 2], [-tw / 2, th / 4], [-tw / 2, -th / 4]];
+        colP = tw + g; rowP = th * 0.75 + g; stag = 'row-x';
+      }
+    } else if (sh === 'square') {
+      rel = [[-tw / 2, -th / 2], [tw / 2, -th / 2], [tw / 2, th / 2], [-tw / 2, th / 2]];
+      colP = tw + g; rowP = th + g; stag = 'brick';
+    } else if (sh === 'rectangle') {
+      var sm = Math.min(tw, th), lg = Math.max(tw, th);
+      var rw = t.or === 'pointy' ? sm : lg, rh = t.or === 'pointy' ? lg : sm;
+      rel = [[-rw / 2, -rh / 2], [rw / 2, -rh / 2], [rw / 2, rh / 2], [-rw / 2, rh / 2]];
+      colP = rw + g; rowP = rh + g; stag = 'brick';
+    } else return null;
+    var bb = bbox(rel);
+    return { rel: rel, colP: colP, rowP: rowP, stag: stag, pattern: t.pattern || 0,
+      extW: bb.x1 - bb.x0, extH: bb.y1 - bb.y0, area: area(rel), minDim: Math.min(tw, th), sh: sh };
+  }
+  function parity(n) { return ((n % 2) + 2) % 2; }
+  function center(tm, ox, oy, row, col) {
+    var x = ox + col * tm.colP, y = oy + row * tm.rowP;
+    if (tm.stag === 'row-x' && parity(row)) x += tm.colP / 2;
+    else if (tm.stag === 'col-y' && parity(col)) y += tm.rowP / 2;
+    else if (tm.stag === 'brick' && tm.pattern > 0 && parity(row)) x += tm.colP * tm.pattern;
+    return [x, y];
+  }
+
+  // ---------- problem setup ----------
+  function setup(input, opts) {
+    opts = opts || {};
+    var C = input;
+    var tm = tileModel(C.tile);
+    if (!tm) return null;
+    var wall = wallDownFromC(C);
+    var A = 0;
+    for (var i = 0; i < wall.length; i++) { var q = wall[(i + 1) % wall.length]; A += wall[i][0] * q[1] - q[0] * wall[i][1]; }
+    var planes = [];
+    for (var k = 0; k < wall.length; k++) {
+      var P = wall[k], Q = wall[(k + 1) % wall.length];
+      var dx = Q[0] - P[0], dy = Q[1] - P[1], len = Math.sqrt(dx * dx + dy * dy);
+      if (len < 1e-9) continue;
+      var nx = A > 0 ? dy / len : -dy / len, ny = A > 0 ? -dx / len : dx / len;
+      var side = nx < -0.7 ? 'left' : nx > 0.7 ? 'right' : ny < -0.7 ? 'top' : ny > 0.7 ? 'bottom' : 'other';
+      planes.push({ nx: nx, ny: ny, c: nx * P[0] + ny * P[1], side: side });
+    }
+    // convexity check: every vertex must satisfy every plane
+    var convex = true;
+    for (var a = 0; a < wall.length; a++) for (var b = 0; b < planes.length; b++)
+      if (planes[b].nx * wall[a][0] + planes[b].ny * wall[a][1] > planes[b].c + 1e-6) convex = false;
+    var lH = C.wall.lH || 0;
+    var voids = (C.voids || []).map(function (v) {
+      return { label: v.l || v.label || 'Cutout', x0: v.x, x1: v.x + v.w, y0: lH - v.y - v.h, y1: lH - v.y, w: v.w, h: v.h };
+    });
+    var wb = bbox(wall);
+    var thr = Math.min(Math.max(2, tm.minDim / 3), tm.minDim / 2);
+    var focal = null;
+    voids.forEach(function (v) { if (!focal || v.w * v.h > focal.w * focal.h) focal = v; });
+    return { tm: tm, wall: wall, planes: planes, convex: convex, voids: voids, wb: wb, thr: thr, focal: focal,
+      tile: C.tile, visible: opts.visible === 'top' ? 'top' : 'bottom', g: C.tile.gr || 0 };
+  }
+  function applicable(input) {
+    if (!input || !input.tile || !input.wall) return { ok: false, why: 'missing wall or tile' };
+    var sh = input.tile.sh;
+    if (sh !== 'hexagon' && sh !== 'square' && sh !== 'rectangle') return { ok: false, why: 'pro layout covers rectangle, square and hexagon tile' };
+    var S = setup(input);
+    if (!S) return { ok: false, why: 'unsupported tile' };
+    if (!S.convex) return { ok: false, why: 'pro layout needs a convex wall outline' };
+    if (S.voids.length > 12) return { ok: false, why: 'too many cutouts' };
+    return { ok: true };
+  }
+
+  // ---------- evaluation ----------
+  function subtractVoid(piece, v) {
+    var out = [], parts;
+    parts = [clipHalf(piece, 1, 0, v.x0)];                    // left of void
+    parts.push(clipHalf(piece, -1, 0, -v.x1));                 // right of void
+    var mid = clipHalf(clipHalf(piece, -1, 0, -v.x0), 1, 0, v.x1);
+    parts.push(clipHalf(mid, 0, 1, v.y0));                     // above void (y smaller)
+    parts.push(clipHalf(mid, 0, -1, -v.y1));                   // below void
+    for (var i = 0; i < parts.length; i++) if (parts[i].length >= 3 && area(parts[i]) > 0.02 && minWidth(parts[i]) >= TOL) out.push(parts[i]);
+    return out;
+  }
+  function evaluate(S, ox, oy, detail) {
+    var tm = S.tm, wb = S.wb, planes = S.planes, voids = S.voids, thr = S.thr;
+    var rowsMin = Math.floor((wb.y0 - oy - tm.extH) / tm.rowP) - 2, rowsMax = Math.ceil((wb.y1 - oy + tm.extH) / tm.rowP) + 2;
+    var colsMin = Math.floor((wb.x0 - ox - tm.extW - tm.colP) / tm.colP) - 2, colsMax = Math.ceil((wb.x1 - ox + tm.extW + tm.colP) / tm.colP) + 2;
+    var full = 0, cut = 0, slivers = 0, sliverSmooth = 0, wasteIn2 = 0;
+    var S_side = { left: 0, right: 0, top: 0, bottom: 0, other: 0 };
+    var edgeInfo = { left: [], right: [], top: [], bottom: [] };
+    var nicheTiles = [], sliverList = [];
+    var ncx = S.focal ? (S.focal.x0 + S.focal.x1) / 2 : 0;
+    var groups = {};
+    var halfH = tm.extH / 2, halfW = tm.extW / 2;
+    for (var r = rowsMin; r <= rowsMax; r++) {
+      for (var c = colsMin; c <= colsMax; c++) {
+        var ce = center(tm, ox, oy, r, c);
+        var cx = ce[0], cy = ce[1];
+        if (cx + halfW < wb.x0 - 1e-6 || cx - halfW > wb.x1 + 1e-6 || cy + halfH < wb.y0 - 1e-6 || cy - halfH > wb.y1 + 1e-6) continue;
+        var poly = tm.rel.map(function (p) { return [p[0] + cx, p[1] + cy]; });
+        var bx0 = cx - halfW, bx1 = cx + halfW, by0 = cy - halfH, by1 = cy + halfH;
+        var inside = insideConvex(planes, bx0, by0) && insideConvex(planes, bx1, by0) && insideConvex(planes, bx1, by1) && insideConvex(planes, bx0, by1);
+        var hitsVoid = false;
+        for (var vi = 0; vi < voids.length; vi++) { var vv = voids[vi]; if (bx1 > vv.x0 && bx0 < vv.x1 && by1 > vv.y0 && by0 < vv.y1) { hitsVoid = true; break; } }
+        if (inside && !hitsVoid) {
+          full++;
+          if (S.focal && cy + halfH > S.focal.y0 - tm.rowP && cy - halfH < S.focal.y1 + tm.rowP) {
+            var key = (tm.stag === 'col-y') ? 'all' : String(Math.round(cy * 1000));
+            (groups[key] = groups[key] || []).push(cx);
+          }
+          continue;
+        }
+        var pieces = [poly];
+        for (var pi = 0; pi < planes.length; pi++) {
+          var pl = planes[pi];
+          // quick skip: plane does not cut this tile
+          var worst = -Infinity;
+          for (var q = 0; q < poly.length; q++) { var d = pl.nx * poly[q][0] + pl.ny * poly[q][1] - pl.c; if (d > worst) worst = d; }
+          if (worst > 1e-9) {
+            var cl = clipHalf(poly, pl.nx, pl.ny, pl.c);
+            var removed = 1 - (cl.length >= 3 ? area(cl) : 0) / tm.area;
+            if (cl.length >= 3 && removed < 0.995) {
+              var lo = Infinity, hi = -Infinity;
+              for (var m = 0; m < cl.length; m++) { var pr = pl.nx * cl[m][0] + pl.ny * cl[m][1]; if (pr < lo) lo = pr; if (pr > hi) hi = pr; }
+              if (hi - lo >= TOL) {
+                S_side[pl.side] += removed;
+                if (edgeInfo[pl.side]) edgeInfo[pl.side].push({ remain: hi - lo, removed: removed, cx: cx, cy: cy });
+              }
+            }
+          }
+          pieces = pieces.map(function (pc) { return clipHalf(pc, pl.nx, pl.ny, pl.c); }).filter(function (pc) { return pc.length >= 3; });
+          if (!pieces.length) break;
+        }
+        pieces = pieces.filter(function (pc) { return area(pc) > 0.02 && minWidth(pc) >= TOL; });
+        if (!pieces.length) continue;
+        var touchedVoid = false;
+        for (var v2 = 0; v2 < voids.length; v2++) {
+          var next = [];
+          for (var pc2 = 0; pc2 < pieces.length; pc2++) {
+            var pb = bbox(pieces[pc2]);
+            var vd = voids[v2];
+            if (pb.x1 > vd.x0 && pb.x0 < vd.x1 && pb.y1 > vd.y0 && pb.y0 < vd.y1) { touchedVoid = true; var sp = subtractVoid(pieces[pc2], vd); for (var z = 0; z < sp.length; z++) next.push(sp[z]); }
+            else next.push(pieces[pc2]);
+          }
+          pieces = next;
+        }
+        if (!pieces.length) continue; // fully inside a cutout
+        var vis = 0;
+        for (var u = 0; u < pieces.length; u++) vis += area(pieces[u]);
+        if (vis >= 0.995 * tm.area && !touchedVoid) { full++; continue; }
+        cut++;
+        wasteIn2 += tm.area - vis;
+        var tileMinW = Infinity;
+        for (var w2 = 0; w2 < pieces.length; w2++) {
+          var mw = minWidth(pieces[w2]);
+          if (mw < tileMinW) tileMinW = mw;
+          if (mw < thr) {
+            slivers++; sliverSmooth += (thr - mw) * (thr - mw);
+            if (detail) sliverList.push({ cx: cx, cy: cy, width: mw, nearCutout: touchedVoid });
+          }
+        }
+        if (touchedVoid) nicheTiles.push({ cx: cx, cy: cy, minW: tileMinW });
+        if (S.focal && touchedVoid) {
+          var key2 = (tm.stag === 'col-y') ? 'all' : String(Math.round(cy * 1000));
+          (groups[key2] = groups[key2] || []).push(cx);
+        }
+      }
+    }
+    // niche symmetry: distance from the niche centerline to a tile center or a joint, averaged over courses
+    var nicheOff = 0;
+    if (S.focal) {
+      var keys = Object.keys(groups), tot = 0, cnt = 0;
+      keys.forEach(function (k) {
+        var xs = groups[k].slice().sort(function (a, b) { return a - b; });
+        var best = Infinity;
+        for (var i = 0; i < xs.length; i++) {
+          best = Math.min(best, Math.abs(xs[i] - ncx));
+          if (i + 1 < xs.length) best = Math.min(best, Math.abs((xs[i] + xs[i + 1]) / 2 - ncx));
+        }
+        if (best < Infinity) { tot += best; cnt++; }
+      });
+      nicheOff = cnt ? tot / cnt : 0;
+    }
+    var wallArea = area(S.wall);
+    var pen = {
+      slivers: 10000 * slivers,
+      fragility: 60 * sliverSmooth,
+      balance: 120 * Math.abs(S_side.left - S_side.right),
+      visibleEdge: (S.visible === 'bottom' ? 700 : 150) * S_side.bottom + (S.visible === 'top' ? 700 : 150) * S_side.top,
+      niche: 50 * nicheOff,
+      cuts: 4 * cut,
+      waste: 8 * (wasteIn2 / 144),
+      lippage: 0
+    };
+    if (tm.sh === 'rectangle' && tm.pattern >= 0.45 && tm.pattern <= 0.55 && Math.max(S.tile.w, S.tile.h) >= 15) pen.lippage = 400;
+    var score = 0;
+    for (var kk in pen) score += pen[kk];
+    var res = { score: score, pen: pen, full: full, cut: cut, slivers: slivers, S: S_side, nicheOff: nicheOff, wasteSqFt: wasteIn2 / 144, ox: ox, oy: oy };
+    if (detail) { res.edgeInfo = edgeInfo; res.nicheTiles = nicheTiles; res.sliverList = sliverList; res.wallArea = wallArea; }
+    return res;
+  }
+
+  // The app's older score-based shift (full x 50 - cuts x 5 - small cuts x 100), approximated with the same geometry.
+  function legacyShift(S) {
+    var tm = S.tm, best = null;
+    var stepX = S.tile.w / 8, stepY = S.tile.h / 8;
+    function sc(ox, oy) {
+      var r = evaluate(S, ox, oy, false);
+      var small = r.slivers; // pieces under the sliver threshold stand in for the old 25% rule
+      return { r: r, s: r.full * 50 - r.cut * 5 - small * 100 };
+    }
+    for (var ox = 0; ox < S.tile.w - 1e-9; ox += stepX) for (var oy = 0; oy < S.tile.h - 1e-9; oy += stepY) {
+      var t = sc(ox, oy); if (!best || t.s > best.s) best = { s: t.s, ox: ox, oy: oy, r: t.r };
+    }
+    var bx = best.ox, by = best.oy;
+    for (var fx = bx - stepX; fx <= bx + stepX + 1e-9; fx += stepX / 4) for (var fy = by - stepY; fy <= by + stepY + 1e-9; fy += stepY / 4) {
+      var ox2 = ((fx % S.tile.w) + S.tile.w) % S.tile.w, oy2 = ((fy % S.tile.h) + S.tile.h) % S.tile.h;
+      var t2 = sc(ox2, oy2); if (t2.s > best.s) best = { s: t2.s, ox: ox2, oy: oy2, r: t2.r };
+    }
+    return best;
+  }
+
+  function mod(a, p) { return ((a % p) + p) % p; }
+
+  // ---------- anchors ----------
+  function anchors(S) {
+    var tm = S.tm, wb = S.wb;
+    var Pxp = tm.stag === 'col-y' ? 2 * tm.colP : tm.colP;           // horizontal period incl. parity
+    var Pyp = (tm.stag === 'row-x' || tm.stag === 'brick') ? 2 * tm.rowP : tm.rowP;
+    var Wc = (wb.x0 + wb.x1) / 2, Hc = (wb.y0 + wb.y1) / 2;
+    var H = [
+      { name: 'tile centered on the wall', ox: Wc },
+      { name: 'grout joint centered on the wall', ox: Wc - tm.colP / 2 },
+      { name: 'tile flush to the left wall', ox: wb.x0 + tm.extW / 2 },
+      { name: 'tile flush to the right wall', ox: wb.x1 - tm.extW / 2 }
+    ];
+    if (S.focal) {
+      var ncx = (S.focal.x0 + S.focal.x1) / 2;
+      H.push({ name: 'tile centered on the niche', ox: ncx, niche: true });
+      H.push({ name: 'grout joint centered on the niche', ox: ncx - tm.colP / 2, niche: true });
+    }
+    var hs = [];
+    H.forEach(function (h) {
+      [0, tm.colP].forEach(function (shift, idx) {
+        if (idx === 1 && tm.stag !== 'col-y' && !(tm.stag === 'row-x')) return;
+        hs.push({ name: h.name + (idx ? ' (alternate stagger)' : ''), niche: !!h.niche, ox: mod(h.ox + shift, Pxp), key: h.name });
+      });
+    });
+    return { H: hs, Pxp: Pxp, Pyp: Pyp, Hc: Hc, Wc: Wc };
+  }
+
+  function bestOy(S, ox, Pyp, step) {
+    var best = null;
+    for (var oy = 0; oy < Pyp - 1e-9; oy += step) {
+      var r = evaluate(S, ox, oy, false);
+      if (!best || r.score < best.score) best = r;
+    }
+    // refine
+    var rb = best, fs = step / 4;
+    for (var o2 = best.oy - step; o2 <= best.oy + step + 1e-9; o2 += fs) {
+      var oo = mod(o2, Pyp), r2 = evaluate(S, ox, oo, false);
+      if (r2.score < rb.score) rb = r2;
+    }
+    return rb;
+  }
+
+  function describe(S, res) {
+    // name the winning alignment in plain terms
+    var tm = S.tm, A = anchors(S), out = [];
+    var hn = null, hd = Infinity;
+    A.H.forEach(function (h) {
+      var d = Math.abs(mod(res.ox - h.ox + A.Pxp / 2, A.Pxp) - A.Pxp / 2);
+      if (d < hd) { hd = d; hn = h; }
+    });
+    if (hn && hd <= 0.1) out.push('horizontal: ' + hn.name.replace(' (alternate stagger)', ''));
+    else out.push('horizontal: shifted ' + fmtIn(mod(res.ox, A.Pxp)) + ' from the left wall to avoid slivers');
+    return out;
+  }
+
+  // ---------- main search ----------
+  function optimize(input, opts) {
+    opts = opts || {};
+    var S = setup(input, opts);
+    var ok = applicable(input);
+    if (!ok.ok) return { applicable: false, why: ok.why };
+    var started = Date.now(), budget = opts.budgetMs || 12000;
+    var A = anchors(S), cands = [];
+    function push(name, r, family) { cands.push({ name: name, family: family, ox: r.ox, oy: r.oy, score: r.score, pen: r.pen, full: r.full, cut: r.cut, slivers: r.slivers, sides: r.S, nicheOff: r.nicheOff, wasteSqFt: r.wasteSqFt }); }
+    // 1. each horizontal anchor with the best vertical position
+    var fam = {};
+    A.H.forEach(function (h) {
+      if (Date.now() - started > budget) return;
+      var r = bestOy(S, h.ox, A.Pyp, Math.max(0.125, A.Pyp / 96));
+      var f = fam[h.key];
+      if (!f || r.score < f.r.score) fam[h.key] = { r: r, h: h };
+    });
+    Object.keys(fam).forEach(function (k) { push(k + ' (best vertical position)', fam[k].r, k); });
+    // 2. coarse scan of every position, refined
+    var step = Math.max(0.25, Math.min(A.Pxp, A.Pyp) / 28), scanBest = [];
+    for (var ox = 0; ox < A.Pxp - 1e-9; ox += step) {
+      if (Date.now() - started > budget) break;
+      for (var oy = 0; oy < A.Pyp - 1e-9; oy += step) {
+        var r = evaluate(S, ox, oy, false);
+        scanBest.push(r);
+      }
+    }
+    scanBest.sort(function (a, b) { return a.score - b.score; });
+    var top = scanBest.slice(0, 5), refined = null;
+    top.forEach(function (t) {
+      var fs = step / 4;
+      for (var xx = t.ox - step; xx <= t.ox + step + 1e-9; xx += fs) for (var yy = t.oy - step; yy <= t.oy + step + 1e-9; yy += fs) {
+        var r2 = evaluate(S, mod(xx, A.Pxp), mod(yy, A.Pyp), false);
+        if (!refined || r2.score < refined.score) refined = r2;
+      }
+    });
+    if (refined) push('best of a full position scan', refined, 'scan');
+    // 3. the app's earlier shift
+    var lg = null;
+    if (Date.now() - started < budget * 1.5) { lg = legacyShift(S); push("app's earlier score-based shift", evaluate(S, lg.ox, lg.oy, false), 'legacy'); }
+    cands.sort(function (a, b) { return a.score - b.score; });
+    var best = cands[0];
+    var detail = evaluate(S, best.ox, best.oy, true);
+    return { applicable: true, best: best, candidates: cands, detail: detail, setup: S, reasons: describe(S, best), elapsedMs: Date.now() - started };
+  }
+
+  // ---------- plan / summary ----------
+  function stats(arr) {
+    if (!arr.length) return null;
+    var min = Infinity, max = -Infinity, sum = 0;
+    arr.forEach(function (x) { if (x < min) min = x; if (x > max) max = x; sum += x; });
+    return { n: arr.length, min: min, max: max, avg: sum / arr.length };
+  }
+  function summarize(res, opts) {
+    opts = opts || {};
+    var S = res.setup, d = res.detail, tm = S.tm, lines = [];
+    var tileName = S.tile.sh + ' ' + fmtIn(S.tile.w) + ' x ' + fmtIn(S.tile.h) + ' (actual), ' + fmtIn(S.g) + ' grout';
+    var wb = S.wb;
+    lines.push('Wall ' + fmtIn(wb.x1 - wb.x0) + ' wide x ' + fmtIn(wb.y1 - wb.y0) + ' tall' + (S.voids.length ? ', ' + S.voids.length + ' cutout(s)' : '') + '. Tile: ' + tileName + '.');
+    lines.push('Pattern start (app setting): ' + fmtIn(res.best.ox) + ' across, ' + fmtIn(res.best.oy) + ' down from the wall\'s top-left corner, measured to a tile center.');
+    var hz = (res.reasons[0] || '').replace(/^horizontal: /, '');
+    lines.push('Pick: ' + (hz ? 'across the wall, ' + hz : res.best.name) + '.');
+    var cmp = [];
+    function bestOf(prefixes) {
+      var b = null;
+      (res.candidates || []).forEach(function (c) { if (prefixes.some(function (p) { return c.name.indexOf(p) === 0; }) && (!b || c.score < b.score)) b = c; });
+      return b;
+    }
+    var cw = bestOf(['tile centered on the wall', 'grout joint centered on the wall']);
+    var cn = bestOf(['tile centered on the niche', 'grout joint centered on the niche']);
+    if (cw) cmp.push('centered on the wall: ' + cw.slivers + ' narrow piece(s), ' + cw.full + ' full + ' + cw.cut + ' cut');
+    if (cn) cmp.push('centered on the niche: ' + cn.slivers + ' narrow piece(s), ' + cn.full + ' full + ' + cn.cut + ' cut');
+    if (cmp.length) lines.push('Compared: ' + cmp.join('; ') + '.');
+    function side(name, key, dim) {
+      var arr = d.edgeInfo[key] || [];
+      var cuts = arr.filter(function (e) { return e.removed > 0.02; });
+      if (!cuts.length) { lines.push(name + ': full tiles to the edge.'); return; }
+      var s = stats(cuts.map(function (e) { return e.remain; }));
+      var fullish = arr.length - cuts.length;
+      lines.push(name + ': ' + cuts.length + ' cut tile(s), remaining ' + fmtIn(s.min) + ' to ' + fmtIn(s.max) + ' (avg ' + fmtIn(s.avg) + ')' + (fullish > 0 ? ', ' + fullish + ' near-full' : '') + '.');
+    }
+    side('Left edge', 'left'); side('Right edge', 'right'); side('Bottom (tub line)', 'bottom'); side('Top (ceiling)', 'top');
+    if (S.voids.length) {
+      S.voids.forEach(function (v) {
+        var around = d.nicheTiles.filter(function (t) { return t.cx > v.x0 - tm.extW && t.cx < v.x1 + tm.extW && t.cy > v.y0 - tm.extH && t.cy < v.y1 + tm.extH; });
+        var mn = around.length ? Math.min.apply(null, around.map(function (t) { return t.minW; })) : null;
+        lines.push((v.label || 'Cutout') + ' ' + fmtIn(v.w) + ' x ' + fmtIn(v.h) + ': ' + around.length + ' tile(s) cut around it' + (mn !== null ? ', narrowest piece ' + fmtIn(mn) : '') + '; niche centerline is ' + fmtIn(res.best.nicheOff) + ' from the nearest tile center or joint.');
+      });
+    }
+    var tiles = res.best.full + res.best.cut;
+    var o10 = Math.ceil(tiles * 1.10), o15 = Math.ceil(tiles * 1.15);
+    lines.push('Count: ' + res.best.full + ' full + ' + res.best.cut + ' cut = ' + tiles + ' tiles; order ' + o10 + ' (10% overage) to ' + o15 + ' (15% overage).');
+    if (res.best.slivers) lines.push('Warning: ' + res.best.slivers + ' sliver piece(s) under ' + fmtIn(S.thr) + ' remain in this layout.');
+    else lines.push('No pieces narrower than ' + fmtIn(S.thr) + ' (1/3 of the tile or 2", whichever is larger, capped at half the tile).');
+    var box = opts.box;
+    if (box) {
+      var per = box.tiles ? box.tiles : (box.sqft ? Math.max(1, Math.floor(box.sqft * 144 / tm.area)) : 0);
+      if (per) lines.push('Boxes: ' + Math.ceil(o10 / per) + ' to ' + Math.ceil(o15 / per) + ' at ' + per + ' tile(s) per box.');
+    }
+    return { text: lines.join('\n'), lines: lines, tiles: tiles, order10: o10, order15: o15 };
+  }
+
+  // Evaluate one fixed position and package it like optimize() so summarize() can describe it.
+  function planAt(input, ox, oy, opts) {
+    var S = setup(input, opts), ok = applicable(input);
+    if (!ok.ok) return { applicable: false, why: ok.why };
+    var d = evaluate(S, ox, oy, true);
+    var best = { name: 'position stored in the link', ox: ox, oy: oy, score: d.score, pen: d.pen, full: d.full, cut: d.cut, slivers: d.slivers, sides: d.S, nicheOff: d.nicheOff, wasteSqFt: d.wasteSqFt };
+    best.name = 'chosen layout';
+    return { applicable: true, best: best, candidates: [best], detail: d, setup: S, reasons: describe(S, best) };
+  }
+
+  var api = { optimize: optimize, planAt: planAt, evaluate: evaluate, setup: setup, applicable: applicable, summarize: summarize, fmtIn: fmtIn, wallDownFromC: wallDownFromC, anchors: anchors };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.LayItPro = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+/* ===== end pro optimizer ===== */
+
 function layitLinkExtractCode(text) {
     var s = String(text || '').trim();
     var m = s.match(/[#&?]layout=([A-Za-z0-9_-]+)/);
@@ -14004,7 +14520,16 @@ function layitLinkBuild(spec) {
         view: { z: 5, ox: 0, oy: 0, panX: 0, panY: 0, oxInches: 0, oyInches: 0 }
     };
     if (polygon) newC.polygon = polygon;
-    return { C: newC, name: String(spec.name || 'Layout from link').slice(0, 60), optimize: spec.optimize !== false, lock: spec.lock !== false };
+    var note = typeof spec.note === 'string' ? spec.note.slice(0, 2500) : '';
+    var optMode = (spec.optimize === false || spec.optimize === 'none') ? 'none' : (spec.optimize === 'shift' ? 'shift' : 'pro');
+    var start = null;
+    if (spec.start && typeof spec.start === 'object') {
+        var sx = Number(spec.start.x), sy = Number(spec.start.y);
+        if (!isFinite(sx) || !isFinite(sy) || Math.abs(sx) > 9999 || Math.abs(sy) > 9999) throw new Error('bad start');
+        start = { x: sx * f, y: sy * f };
+    }
+    var visible = spec.visibleEdge === 'top' ? 'top' : 'bottom';
+    return { C: newC, name: String(spec.name || 'Layout from link').slice(0, 60), optimize: optMode, start: start, note: note, visible: visible, lock: spec.lock !== false };
 }
 
 function layitLinkSyncEditors() {
@@ -14069,7 +14594,18 @@ function layitLinkApply(code) {
         C.view.z = Math.max(0.5, Math.min(12, Math.round(z * 100) / 100));
     }
     draw();
-    if (built.optimize) doOptimize();
+    layitProState.visible = built.visible;
+    layitProShowNote(null);
+    if (built.optimize === 'shift') {
+        doOptimizeShift();
+    } else if (built.optimize === 'pro') {
+        if (built.start && layitProRun(built.start)) {
+            if (built.note) layitProShowNote(null, built.note);
+        } else doOptimize();
+    } else if (built.start) {
+        C.view.oxInches = built.start.x;
+        C.view.oyInches = built.start.y;
+    }
     if (built.lock) doLock();
     draw();
     saveCurrentProject();
