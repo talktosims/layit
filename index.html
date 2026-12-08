@@ -2887,17 +2887,13 @@ function autoPopulatePerimeterRect() {
     ];
     perimeterState.closed = true;
 
-    // Create segments with existing measurements
+    var edgeLens = quadEdgeLengths();
     perimeterState.segments = [
-        { p1: perimeterState.points[0], p2: perimeterState.points[1], length: C.wall.tW, measured: true },  // top
-        { p1: perimeterState.points[1], p2: perimeterState.points[2], length: C.wall.lH, measured: true },  // right
-        { p1: perimeterState.points[2], p2: perimeterState.points[3], length: C.wall.tW, measured: true },  // bottom (use tW, could differ with bV)
-        { p1: perimeterState.points[3], p2: perimeterState.points[0], length: C.wall.lH, measured: true }   // left
+        { p1: perimeterState.points[0], p2: perimeterState.points[1], length: edgeLens[0], measured: true },
+        { p1: perimeterState.points[1], p2: perimeterState.points[2], length: edgeLens[1], measured: true },
+        { p1: perimeterState.points[2], p2: perimeterState.points[3], length: edgeLens[2], measured: true },
+        { p1: perimeterState.points[3], p2: perimeterState.points[0], length: edgeLens[3], measured: true }
     ];
-
-    // If out-of-square, adjust bottom and right
-    if (C.wall.bV > 0) perimeterState.segments[2].length = C.wall.tW + C.wall.bV;
-    if (C.wall.rV > 0) perimeterState.segments[1].length = C.wall.lH + C.wall.rV;
 
     // Make canvas non-interactive (closed shape)
     perimeterState.canvas.style.pointerEvents = 'none';
@@ -2915,6 +2911,39 @@ function autoPopulatePerimeterRect() {
 
     // Position overlay inputs after a tick (canvas needs to render first)
     setTimeout(positionSegmentOverlayInputs, 100);
+    rememberPerimeterKey();
+}
+
+function quadEdgeLengths() {
+    var tW = (C.wall && C.wall.tW) || 0;
+    var lH = (C.wall && C.wall.lH) || 0;
+    var rV = (C.wall && C.wall.rV) || 0;
+    var bV = (C.wall && C.wall.bV) || 0;
+    return [tW, lH + rV, tW + bV, lH];
+}
+
+var _perimeterWallKey = null;
+function rememberPerimeterKey() {
+    try { _perimeterWallKey = JSON.stringify({ w: C.wall, p: C.polygon || null }); } catch (e) {}
+}
+
+function focusInside(selector) {
+    var a = document.activeElement;
+    return !!(a && a.closest && a.closest(selector));
+}
+
+function refreshPerimeterFromState() {
+    if (!perimeterState || !perimeterState.canvas) return;
+    if (!(C.wall && C.wall.tW > 0 && C.wall.lH > 0)) return;
+    var key = '';
+    try { key = JSON.stringify({ w: C.wall, p: C.polygon || null }); } catch (e) { return; }
+    if (key === _perimeterWallKey && perimeterState.closed && perimeterState.segments && perimeterState.segments.length) return;
+    if (focusInside('#segmentOverlayInputs') || focusInside('#wallSegmentsList')) return;
+    perimeterState.points = [];
+    perimeterState.closed = false;
+    perimeterState.segments = [];
+    perimeterState.selectedSegment = null;
+    autoPopulatePerimeterRect();
 }
 
 // Set perimeter mode (wall or floor)
@@ -3373,6 +3402,7 @@ function undoMeasurement(index) {
         var overlayInputs = document.querySelectorAll('#segmentOverlayInputs input');
         if (overlayInputs[index]) overlayInputs[index].focus();
     }, 150);
+    try { draw(); } catch (e) {}
 }
 
 // Undo the last entered measurement
@@ -3384,7 +3414,10 @@ function undoLastMeasurement() {
 }
 
 // Set segment length
+var _fillingPerimeter = 0;
+
 function setSegmentLength(index, value) {
+    if (_fillingPerimeter) return;
     var length = parseFloat(value);
     if (isNaN(length) || length <= 0) {
         return; // Silently ignore — user is still typing
@@ -3433,7 +3466,8 @@ function positionSegmentOverlayInputs() {
     var scaleX = rect.width / canvas.width;
     var scaleY = rect.height / canvas.height;
 
-    // Build overlay inputs
+    _fillingPerimeter++;
+    try {
     var html = '';
     perimeterState.segments.forEach(function(seg, i) {
         var midX = (seg.p1.x + seg.p2.x) / 2 * scaleX;
@@ -3467,6 +3501,7 @@ function positionSegmentOverlayInputs() {
     });
 
     container.innerHTML = html;
+    } finally { setTimeout(function() { _fillingPerimeter--; }, 0); }
 }
 
 // Apply the perimeter dimensions
@@ -3518,7 +3553,9 @@ function applyPerimeter(silent) {
     
     var width = maxX - minX;
     var height = maxY - minY;
-    
+    if (!(width > 0) || !(height > 0) || !isFinite(width) || !isFinite(height)) return;
+    if (!C.wall || !C.view || !Array.isArray(C.voids)) return;
+
     // Shift polygon so min corner is at origin, and flip Y so bottom = 0
     polygon.forEach(function(p) {
         p.x = p.x - minX;
@@ -3533,8 +3570,11 @@ function applyPerimeter(silent) {
     C.wall.lH = height;
     C.wall.rV = 0;
     C.wall.bV = 0;
-    
+    if (!Array.isArray(C.voids)) C.voids = [];
+    if (!C.view) C.view = { z: 5, ox: 0, oy: 0, panX: 0, panY: 0, oxInches: 0, oyInches: 0 };
+
     markUnsaved();
+    rememberPerimeterKey();
     draw();
 
     if (!silent) {
@@ -8598,6 +8638,13 @@ function draw() {
     var tileReady = C.tile.w > 0 && C.tile.h > 0;
 
     if (!perimeterReady || !tileReady) {
+        full = 0;
+        part = 0;
+        var emptyFull = document.getElementById('fullCount');
+        var emptyCut = document.getElementById('cutCount');
+        if (emptyFull) emptyFull.textContent = '0';
+        if (emptyCut) emptyCut.textContent = '0';
+        if (typeof updateTileCount === 'function') updateTileCount();
         cx.fillStyle = '#999999';
         cx.font = 'bold 16px sans-serif';
         cx.textAlign = 'center';
@@ -13463,8 +13510,13 @@ var INITIAL_BOOTSTRAP_KEY = 'layit_initial_bootstrap_version';
 // Save current state to localStorage (called on any change)
 function autoSaveState() {
     try {
+        // Never persist a project draw() could not reload. JSON turns NaN into null and
+        // drops undefined, which is how a zero wall or a missing view/voids list got saved.
+        if (typeof layitStateUsable !== 'function' || !layitStateUsable(C)) return;
+        var snapshot = JSON.parse(JSON.stringify(C));
+        if (!layitStateUsable(snapshot)) return;
         var state = {
-            C: C,
+            C: snapshot,
             cutTileStates: getPersistableCutTileStates(),
             patternLocked: patternLocked,
             savedPatternPosition: savedPatternPosition ? JSON.parse(JSON.stringify(savedPatternPosition)) : null,
@@ -13565,6 +13617,7 @@ function autoRestoreState() {
 var originalDraw = draw;
 draw = function() {
     originalDraw();
+    try { if (typeof syncEditorsFromState === 'function') syncEditorsFromState(); } catch (e) {}
     autoSaveState();
 };
 
@@ -13736,19 +13789,95 @@ initTileDb();
 loadCompanyBranding();
 
 // Try to restore last session first
+function setSelectIfPresent(id, value) {
+    var el = document.getElementById(id);
+    if (!el || value === undefined || value === null) return;
+    var s = String(value);
+    for (var i = 0; i < el.options.length; i++) {
+        if (el.options[i].value === s) { el.value = s; return; }
+    }
+}
+
+var _editorSyncKey = '';
+var _syncDepth = 0;
+var _syncedShape = '';
+
 function syncEditorsFromState() {
-    var shapeEl = document.getElementById('tileShape');
-    if (!shapeEl || !C || !C.tile) return;
-    shapeEl.value = C.tile.sh || 'hexagon';
-    setLengthInputValue('tileW', C.tile.w || '');
-    setLengthInputValue('tileH', C.tile.h || '');
-    var groutEl = document.getElementById('grout');
-    if (groutEl && C.tile.gr) groutEl.value = String(C.tile.gr);
-    var pat = document.getElementById('tilePattern');
-    if (pat) pat.value = (C.tile.pattern === 0 || C.tile.pattern) ? String(C.tile.pattern) : '0';
-    onShape();
-    var orient = document.getElementById('tileOrient');
-    if (orient && C.tile.or) orient.value = C.tile.or;
+    if (_syncDepth) return;
+    if (!C || !C.wall || !C.tile) return;
+    _syncDepth = 1;
+    try {
+        var ready = C.wall.tW > 0 && C.wall.lH > 0 && C.tile.w > 0 && C.tile.h > 0;
+        if (!ready) {
+            full = 0;
+            part = 0;
+            var fc0 = document.getElementById('fullCount');
+            var cc0 = document.getElementById('cutCount');
+            if (fc0) fc0.textContent = '0';
+            if (cc0) cc0.textContent = '0';
+            if (typeof updateTileCount === 'function') updateTileCount();
+        }
+        var key = JSON.stringify({
+            wall: C.wall,
+            poly: C.polygon || null,
+            tile: C.tile,
+            voids: C.voids || null
+        });
+        if (key === _editorSyncKey) return;
+        _editorSyncKey = key;
+
+        if (!focusInside('#segmentOverlayInputs') && !focusInside('#wallSegmentsList')) {
+            if (ready) {
+                setLengthInputValue('leftH', C.wall.lH);
+                setLengthInputValue('rightVar', C.wall.rV || 0);
+                setLengthInputValue('topW', C.wall.tW);
+                setLengthInputValue('botVar', C.wall.bV || 0);
+                setLengthInputValue('quickWidth', C.wall.tW);
+                setLengthInputValue('quickHeight', C.wall.lH);
+            } else {
+                ['leftH', 'rightVar', 'topW', 'botVar', 'quickWidth', 'quickHeight'].forEach(function(id) {
+                    var el = document.getElementById(id);
+                    if (el) el.value = '';
+                });
+            }
+        }
+        if (!focusInside('#tile')) {
+            var shapeEl = document.getElementById('tileShape');
+            if (shapeEl) {
+                var nextShape = C.tile.sh || 'hexagon';
+                if (shapeEl.value !== nextShape) shapeEl.value = nextShape;
+                if (_syncedShape !== nextShape) {
+                    onShape();
+                    _syncedShape = nextShape;
+                }
+                setSelectIfPresent('tileOrient', C.tile.or || 'pointy');
+                if (C.tile.pattern === 0 || C.tile.pattern) setSelectIfPresent('tilePattern', C.tile.pattern);
+                var nom = document.getElementById('nominalMode');
+                if (!nom || !nom.checked) {
+                    setLengthInputValue('tileW', C.tile.w);
+                    setLengthInputValue('tileH', C.tile.h);
+                }
+                if (C.tile.gr || C.tile.gr === 0) setSelectIfPresent('grout', C.tile.gr);
+                if (C.tile.sh === 'mosaic' && C.tile.subShape) {
+                    setSelectIfPresent('subShape', C.tile.subShape);
+                    setLengthInputValue('subW', C.tile.subW || 1);
+                    setLengthInputValue('subH', C.tile.subH || 1);
+                    if (C.tile.subGr || C.tile.subGr === 0) setSelectIfPresent('subGr', C.tile.subGr);
+                    onSubShapeChange();
+                }
+                if (typeof onNominalToggle === 'function') onNominalToggle();
+            }
+        }
+        var nameEl = document.getElementById('projName');
+        if (nameEl && !nameEl.value && typeof layitLinkState !== 'undefined' && layitLinkState && layitLinkState.name) {
+            nameEl.value = layitLinkState.name;
+        }
+        if (typeof updateVoidList === 'function') updateVoidList();
+        if (typeof refreshPerimeterFromState === 'function') refreshPerimeterFromState();
+    } catch (e) {
+    } finally {
+        _syncDepth = 0;
+    }
 }
 
 var restored = autoRestoreState();
@@ -14656,23 +14785,14 @@ function layitLinkBuild(spec) {
 }
 
 function layitLinkSyncEditors() {
-    document.getElementById('projName').value = layitLinkState.name;
-    setLengthInputValue('quickWidth', C.wall.tW);
-    setLengthInputValue('quickHeight', C.wall.lH);
-    setLengthInputValue('leftH', C.wall.lH);
-    setLengthInputValue('rightVar', C.wall.rV);
-    setLengthInputValue('topW', C.wall.tW);
-    setLengthInputValue('botVar', C.wall.bV);
-    document.getElementById('tileShape').value = C.tile.sh;
-    document.getElementById('tileOrient').value = C.tile.or;
-    document.getElementById('tilePattern').value = String(C.tile.pattern || 0);
-    setLengthInputValue('tileW', C.tile.w);
-    setLengthInputValue('tileH', C.tile.h);
-    document.getElementById('grout').value = String(C.tile.gr);
-    document.getElementById('tilePreset').value = 'custom';
-    document.getElementById('nominalMode').checked = false;
-    onNominalToggle();
-    onShape();
+    var nameEl = document.getElementById('projName');
+    if (nameEl) nameEl.value = layitLinkState.name;
+    var preset = document.getElementById('tilePreset');
+    if (preset) preset.value = 'custom';
+    var nom = document.getElementById('nominalMode');
+    if (nom) nom.checked = false;
+    _editorSyncKey = '';
+    syncEditorsFromState();
 }
 
 var layitLinkState = { name: '' };
@@ -14809,10 +14929,7 @@ function openLayoutLinkFromInput() {
 window.addEventListener('hashchange', function() { if (layitDevFromLocation()) updateProUI(); layitLinkFromLocation(); });
 layitLinkFromLocation(true);
 
-// Auto-show on first launch
-if (!layitStore.getItem('layit_onboarded')) {
-    setTimeout(function() { showOnboarding(); }, 600);
-}
+// The guided tour stays on the Layout button. It does not start by itself.
 
 function showStorageRestrictionNotice() {
     if (layitStore.persistent()) return;
