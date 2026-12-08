@@ -2069,6 +2069,10 @@
             </div>
             <input type="file" id="importFile" accept=".json" style="display:none" onchange="importProject(event)">
             <div style="margin-top:12px;">
+                <div class="field"><label>Open a layout link</label><input type="text" id="layoutLinkInput" placeholder="Paste a layout link" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+                <button class="btn-secondary" onclick="openLayoutLinkFromInput()" style="width:100%;">🔗 Open layout</button>
+            </div>
+            <div style="margin-top:12px;">
                 <button class="btn-secondary" onclick="shareProjectFree()" style="width:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:14px;">
                     <span style="font-size:18px;">📤</span> Share with Friend / Installer
                 </button>
@@ -11196,6 +11200,7 @@ function countTilesForOptimize() {
 
             var verts = getVerts(x, y, tw, th, row, col);
             var cls = classifyTile(verts, wall, voidPolys);
+            var touchesVoid = cls.touchesVoid;
             if (cls.fullyInVoid || !cls.anyIn) continue;
             var isCut = cls.isCut;
             
@@ -13891,6 +13896,213 @@ function restartOnboarding() {
     layitStore.removeItem('layit_visited_tabs');
     showOnboarding();
 }
+
+// ==================== LAYOUT LINK (#layout=...) ====================
+// Opens a layout described by a small JSON spec carried in the URL hash. The hash is never sent to a
+// server. Format: https://talktosims.github.io/layit/#layout=<base64url(UTF-8 JSON)>. See LAYOUT-SPEC.md.
+var LAYIT_LINK_SHAPES = ['rectangle', 'square', 'hexagon', 'herringbone', 'fishscale'];
+
+function layitLinkExtractCode(text) {
+    var s = String(text || '').trim();
+    var m = s.match(/[#&?]layout=([A-Za-z0-9_-]+)/);
+    if (m) return m[1];
+    if (/^[A-Za-z0-9_-]{16,}$/.test(s)) return s;
+    return '';
+}
+
+function layitLinkDecode(code) {
+    var b64 = String(code).replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return JSON.parse(new TextDecoder('utf-8').decode(bytes));
+}
+
+function layitLinkHash(str) {
+    var h = 5381;
+    for (var i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+}
+
+// Validate a spec and turn it into app state. Lengths are inches unless spec.units is "cm".
+function layitLinkBuild(spec) {
+    if (!spec || typeof spec !== 'object') throw new Error('empty layout');
+    var f = spec.units === 'cm' ? 1 / 2.54 : 1;
+    function len(v, label, allowZero) {
+        var n = Number(v);
+        if (!isFinite(n) || n < 0 || (!allowZero && n === 0) || n > 9999) throw new Error('bad ' + label);
+        return n * f;
+    }
+    function signed(v, label) {
+        if (v === undefined || v === null || v === '') return 0;
+        var n = Number(v);
+        if (!isFinite(n) || Math.abs(n) > 9999) throw new Error('bad ' + label);
+        return n * f;
+    }
+    var w = spec.wall || {};
+    var wall;
+    var polygon = null;
+    if (w.polygon) {
+        if (!Array.isArray(w.polygon) || w.polygon.length < 3 || w.polygon.length > 60) throw new Error('bad wall polygon');
+        var pts = w.polygon.map(function(p) {
+            var x = Array.isArray(p) ? p[0] : p.x;
+            var y = Array.isArray(p) ? p[1] : p.y;
+            return { x: signed(x, 'polygon x'), y: signed(y, 'polygon y') };
+        });
+        var minX = Math.min.apply(null, pts.map(function(p) { return p.x; }));
+        var maxX = Math.max.apply(null, pts.map(function(p) { return p.x; }));
+        var minY = Math.min.apply(null, pts.map(function(p) { return p.y; }));
+        var maxY = Math.max.apply(null, pts.map(function(p) { return p.y; }));
+        polygon = pts.map(function(p) { return { x: p.x - minX, y: p.y - minY }; });
+        wall = { lH: maxY - minY, rV: 0, tW: maxX - minX, bV: 0 };
+        if (!(wall.lH > 0) || !(wall.tW > 0)) throw new Error('bad wall polygon');
+    } else if (w.width !== undefined || w.height !== undefined) {
+        wall = { lH: len(w.height, 'wall height'), rV: 0, tW: len(w.width, 'wall width'), bV: 0 };
+    } else {
+        wall = { lH: len(w.lH, 'wall left height'), rV: signed(w.rV, 'wall right variance'), tW: len(w.tW, 'wall top width'), bV: signed(w.bV, 'wall bottom variance') };
+    }
+    var t = spec.tile || {};
+    var sh = String(t.shape || 'rectangle');
+    if (LAYIT_LINK_SHAPES.indexOf(sh) < 0) throw new Error('unsupported tile shape ' + sh);
+    var gr = t.grout === undefined ? 0.125 : len(t.grout, 'grout', true);
+    var tw = len(t.width, 'tile width');
+    var th = sh === 'square' ? tw : len(t.height, 'tile height');
+    if (t.nominal) {
+        tw -= gr;
+        th -= gr;
+        if (!(tw > 0) || !(th > 0)) throw new Error('nominal tile smaller than grout');
+    }
+    var pattern = 0;
+    if (sh === 'rectangle' || sh === 'square') {
+        pattern = Number(t.offset !== undefined ? t.offset : (t.pattern || 0));
+        if (!isFinite(pattern) || pattern < 0 || pattern >= 1) throw new Error('bad tile offset');
+    }
+    // Rectangle/hexagon: "vertical" (long side up the wall) = pointy, "horizontal" = flat.
+    // Herringbone: "right" = pointy (45 degrees right), "left" = flat.
+    var orient = (t.orient === 'flat' || t.orient === 'horizontal' || t.orient === 'left') ? 'flat' : 'pointy';
+    var voids = [];
+    var vin = spec.voids || [];
+    if (!Array.isArray(vin) || vin.length > 30) throw new Error('bad voids');
+    vin.forEach(function(v, i) {
+        var vw = len(v.w, 'cutout ' + (i + 1) + ' width');
+        var vh = len(v.h, 'cutout ' + (i + 1) + ' height');
+        var vx, vy;
+        if (v.cx !== undefined || v.cy !== undefined) {
+            vx = signed(v.cx, 'cutout center x') - vw / 2;
+            vy = signed(v.cy, 'cutout center y') - vh / 2;
+        } else {
+            vx = signed(v.x, 'cutout x');
+            vy = signed(v.y, 'cutout y');
+        }
+        voids.push({ l: String(v.label || v.l || 'Cutout').slice(0, 40), x: vx, y: vy, w: vw, h: vh });
+    });
+    var newC = {
+        wall: wall,
+        tile: { sh: sh, or: orient, w: tw, h: th, gr: gr, pattern: pattern },
+        voids: voids,
+        view: { z: 5, ox: 0, oy: 0, panX: 0, panY: 0, oxInches: 0, oyInches: 0 }
+    };
+    if (polygon) newC.polygon = polygon;
+    return { C: newC, name: String(spec.name || 'Layout from link').slice(0, 60), optimize: spec.optimize !== false, lock: spec.lock !== false };
+}
+
+function layitLinkSyncEditors() {
+    document.getElementById('projName').value = layitLinkState.name;
+    setLengthInputValue('quickWidth', C.wall.tW);
+    setLengthInputValue('quickHeight', C.wall.lH);
+    setLengthInputValue('leftH', C.wall.lH);
+    setLengthInputValue('rightVar', C.wall.rV);
+    setLengthInputValue('topW', C.wall.tW);
+    setLengthInputValue('botVar', C.wall.bV);
+    document.getElementById('tileShape').value = C.tile.sh;
+    document.getElementById('tileOrient').value = C.tile.or;
+    document.getElementById('tilePattern').value = String(C.tile.pattern || 0);
+    setLengthInputValue('tileW', C.tile.w);
+    setLengthInputValue('tileH', C.tile.h);
+    document.getElementById('grout').value = String(C.tile.gr);
+    document.getElementById('tilePreset').value = 'custom';
+    document.getElementById('nominalMode').checked = false;
+    onNominalToggle();
+    onShape();
+}
+
+var layitLinkState = { name: '' };
+
+function layitLinkApply(code) {
+    var built;
+    try {
+        built = layitLinkBuild(layitLinkDecode(code));
+    } catch (err) {
+        showToast('This layout link could not be read (' + (err && err.message ? err.message : 'bad data') + ').', 6000);
+        return false;
+    }
+    var id = 'link_' + layitLinkHash(code);
+    if (getProjects()[id]) {
+        // Same link opened before: restore the saved copy so marked cuts are not lost.
+        unsavedChanges = false;
+        loadProject(id);
+        showTab('diagram');
+        showToast('Opened your saved layout', 2500);
+        return true;
+    }
+    var keep = built.C;
+    C = JSON.parse(JSON.stringify(keep));
+    cutTileStates = {};
+    savedPatternPosition = null;
+    currentProjectId = id;
+    unsavedChanges = false;
+    layitLinkState.name = built.name;
+    layitLinkSyncEditors();
+    C = JSON.parse(JSON.stringify(keep)); // keep exact values; editors round for display
+    if (built.lock) doUnlock();
+    updateVoidList();
+    showTab('diagram');
+    // Fit the whole surface in the canvas (the canvas keeps a fixed 40px margin on each side).
+    var box = document.getElementById('canvasContainer');
+    if (box && box.offsetWidth > 0) {
+        var cw = box.offsetWidth;
+        var ch = Math.max(cw * 0.8, 400);
+        var fw = Math.max(C.wall.tW, C.wall.tW + C.wall.bV);
+        var fh = Math.max(C.wall.lH, C.wall.lH + C.wall.rV);
+        var z = Math.min((cw - 80) / fw, (ch - 80) / fh);
+        C.view.z = Math.max(0.5, Math.min(12, Math.round(z * 100) / 100));
+    }
+    draw();
+    if (built.optimize) doOptimize();
+    if (built.lock) doLock();
+    draw();
+    saveCurrentProject();
+    return true;
+}
+
+function layitLinkFromLocation() {
+    var m = (window.location.hash || '').match(/[#&]layout=([A-Za-z0-9_-]+)/);
+    if (!m) return;
+    layitStore.setItem('layit_onboarded', '1');
+    layitStore.setItem('layit_onboarding_seen', '1');
+    var visited = getVisitedTabs();
+    ['diagram', 'tile', 'voids', 'wall'].forEach(function(id) { if (visited.indexOf(id) < 0) visited.push(id); });
+    layitStore.setItem('layit_visited_tabs', JSON.stringify(visited));
+    var ov = document.getElementById('onboardingOverlay');
+    if (ov) { ov.classList.remove('visible'); ov.style.display = 'none'; }
+    var code = m[1];
+    setTimeout(function() {
+        if (layitLinkApply(code)) {
+            try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (e) {}
+        }
+    }, 120);
+}
+
+function openLayoutLinkFromInput() {
+    var el = document.getElementById('layoutLinkInput');
+    var code = layitLinkExtractCode(el ? el.value : '');
+    if (!code) { showToast('Paste the full layout link', 3000); return; }
+    if (layitLinkApply(code) && el) el.value = '';
+}
+
+window.addEventListener('hashchange', layitLinkFromLocation);
+layitLinkFromLocation();
 
 // Auto-show on first launch
 if (!layitStore.getItem('layit_onboarded')) {
