@@ -13542,6 +13542,98 @@ draw = function() {
 
 // ==================== END AUTO-SAVE ====================
 
+// ==================== DEVELOPER UNLOCK ====================
+// Only the SHA-256 hash of the unlock code lives in this file. Opening #dev=<code> (or pasting that address into
+// Files > Open a layout link) switches Pro on in storage and in a cookie. iOS copies Safari cookies into a new
+// Home Screen app, so the cookie is how the Home Screen app keeps Pro. A wrong code does nothing.
+var LAYIT_DEV_HASH = '3da6b66b048010b6048e5ffcd8c7278651800f1a7d15bb8b71d3281d2729a1b5';
+var LAYIT_DEV_COOKIE = 'layit_dev';
+
+function layitSha256Hex(str) {
+    var K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    var H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    var bytes = [], i, j;
+    for (i = 0; i < str.length; i++) bytes.push(str.charCodeAt(i) & 255);
+    var bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    for (i = 7; i >= 0; i--) bytes.push(i >= 4 ? 0 : (bitLen >>> (i * 8)) & 255);
+    var rotr = function(x, n) { return (x >>> n) | (x << (32 - n)); };
+    for (var off = 0; off < bytes.length; off += 64) {
+        var w = [];
+        for (j = 0; j < 16; j++) w[j] = (bytes[off + j * 4] << 24) | (bytes[off + j * 4 + 1] << 16) | (bytes[off + j * 4 + 2] << 8) | bytes[off + j * 4 + 3];
+        for (j = 16; j < 64; j++) {
+            var s0 = rotr(w[j - 15], 7) ^ rotr(w[j - 15], 18) ^ (w[j - 15] >>> 3);
+            var s1 = rotr(w[j - 2], 17) ^ rotr(w[j - 2], 19) ^ (w[j - 2] >>> 10);
+            w[j] = (w[j - 16] + s0 + w[j - 7] + s1) | 0;
+        }
+        var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+        for (j = 0; j < 64; j++) {
+            var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            var ch = (e & f) ^ (~e & g);
+            var t1 = (h + S1 + ch + K[j] + w[j]) | 0;
+            var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            var mj = (a & b) ^ (a & c) ^ (b & c);
+            var t2 = (S0 + mj) | 0;
+            h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+        }
+        H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+        H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+    }
+    var out = '';
+    for (i = 0; i < 8; i++) out += ('00000000' + (H[i] >>> 0).toString(16)).slice(-8);
+    return out;
+}
+
+function layitDevCodeOk(code) {
+    return typeof code === 'string' && /^[A-Za-z0-9_-]{20,128}$/.test(code) && layitSha256Hex(code) === LAYIT_DEV_HASH;
+}
+
+function layitDevCookiePath() {
+    var p = window.location.pathname || '/';
+    return p.substring(0, p.lastIndexOf('/') + 1) || '/';
+}
+
+function layitDevCookieCode() {
+    try {
+        var m = ('; ' + document.cookie).match(new RegExp('; ' + LAYIT_DEV_COOKIE + '=([A-Za-z0-9_-]+)'));
+        return m ? m[1] : '';
+    } catch (e) { return ''; }
+}
+
+// Returns true (and turns Pro on) only when the code matches the stored hash.
+function layitDevUnlock(code) {
+    if (!layitDevCodeOk(code)) return false;
+    layitStore.setItem('layit_pro', 'true');
+    try {
+        document.cookie = LAYIT_DEV_COOKIE + '=' + code + '; Max-Age=31536000; Path=' + layitDevCookiePath() +
+            '; SameSite=Lax' + (window.location.protocol === 'https:' ? '; Secure' : '');
+    } catch (e) {}
+    if (typeof proUser !== 'undefined') proUser = true;
+    return true;
+}
+
+// Reads #dev=<code> from the address, unlocks if valid, and always removes the parameter from the address.
+function layitDevFromLocation() {
+    var hash = window.location.hash || '';
+    var m = hash.match(/[#&]dev=([A-Za-z0-9_-]*)/);
+    if (!m) return false;
+    var ok = layitDevUnlock(m[1]);
+    try {
+        var rest = hash.replace(/^#/, '').split('&').filter(function(p) { return p && p.indexOf('dev=') !== 0; }).join('&');
+        history.replaceState(null, '', window.location.pathname + window.location.search + (rest ? '#' + rest : ''));
+    } catch (e) {}
+    return ok;
+}
+
+// Launch: a valid cookie (copied from Safari into the Home Screen app) brings Pro back.
+(function() {
+    layitDevFromLocation();
+    var c = layitDevCookieCode();
+    if (c && layitDevCodeOk(c)) layitStore.setItem('layit_pro', 'true');
+})();
+// ==================== END DEVELOPER UNLOCK ====================
+
 // ==================== LAYIT PRO SUBSCRIPTION ====================
 var proUser = layitStore.getItem('layit_pro') === 'true';
 var _isNativeApp = !!(window._nativeApp || (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.purchase));
@@ -13606,6 +13698,7 @@ function updateProUI() {
     }
 }
 // ==================== END LAYIT PRO ====================
+if (proUser && layitDevCookieCode()) updateProUI();
 
 // Initialize
 initTabs();
@@ -14676,12 +14769,16 @@ function layitLinkFromLocation(atLaunch) {
 
 function openLayoutLinkFromInput() {
     var el = document.getElementById('layoutLinkInput');
+    var devMatch = String(el ? el.value : '').match(/[#&?]dev=([A-Za-z0-9_-]+)/);
+    var devOk = !!devMatch && layitDevUnlock(devMatch[1]);
+    if (devOk) updateProUI();
     var code = layitLinkExtractCode(el ? el.value : '');
+    if (devOk && (!code || !/layout=/.test(el.value))) { if (el) el.value = ''; showToast('Pro unlocked on this device', 2500); return; }
     if (!code) { showToast('Paste the full layout link', 3000); return; }
     if (layitLinkApply(code) && el) el.value = '';
 }
 
-window.addEventListener('hashchange', function() { layitLinkFromLocation(); });
+window.addEventListener('hashchange', function() { if (layitDevFromLocation()) updateProUI(); layitLinkFromLocation(); });
 layitLinkFromLocation(true);
 
 // Auto-show on first launch
