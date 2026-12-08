@@ -14556,15 +14556,50 @@ function layitLinkSyncEditors() {
 
 var layitLinkState = { name: '' };
 
+// A Home Screen app starts with empty storage and opens the plain address (no #layout=...), so it never sees the
+// link it was added from. iOS copies Safari's cookies (and nothing else) into a new Home Screen app, so the last
+// opened layout link is also kept in a cookie. A launch with no link and no saved session opens that layout.
+var LAYIT_LINK_COOKIE = 'layit_link';
+
+function layitLinkCookiePath() {
+    var p = window.location.pathname || '/';
+    return p.substring(0, p.lastIndexOf('/') + 1) || '/';
+}
+
+function layitLinkRemember(code, spec) {
+    try {
+        var value = code;
+        if (value.length > 3400 && spec && spec.note) {
+            // Cookies top out near 4 KB. The note is rebuilt from the layout, so it can be dropped.
+            var copy = JSON.parse(JSON.stringify(spec));
+            delete copy.note;
+            value = btoa(unescape(encodeURIComponent(JSON.stringify(copy)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        }
+        if (value.length > 3600) return;
+        document.cookie = LAYIT_LINK_COOKIE + '=' + value + '; Max-Age=31536000; Path=' + layitLinkCookiePath() +
+            '; SameSite=Lax' + (window.location.protocol === 'https:' ? '; Secure' : '');
+    } catch (e) {}
+}
+
+function layitLinkRemembered() {
+    try {
+        var m = ('; ' + document.cookie).match(new RegExp('; ' + LAYIT_LINK_COOKIE + '=([A-Za-z0-9_-]+)'));
+        return m ? m[1] : '';
+    } catch (e) { return ''; }
+}
+
 function layitLinkApply(code) {
     var built;
+    var spec = null;
     try {
-        built = layitLinkBuild(layitLinkDecode(code));
+        spec = layitLinkDecode(code);
+        built = layitLinkBuild(spec);
     } catch (err) {
         showToast('This layout link could not be read (' + (err && err.message ? err.message : 'bad data') + ').', 6000);
         return false;
     }
     var id = 'link_' + layitLinkHash(code);
+    layitLinkRemember(code, spec);
     if (getProjects()[id]) {
         // Same link opened before: restore the saved copy so marked cuts are not lost.
         unsavedChanges = false;
@@ -14614,9 +14649,16 @@ function layitLinkApply(code) {
     return true;
 }
 
-function layitLinkFromLocation() {
+function layitLinkFromLocation(atLaunch) {
     var m = (window.location.hash || '').match(/[#&]layout=([A-Za-z0-9_-]+)/);
-    if (!m) return;
+    if (!m) {
+        if (atLaunch !== true) return;
+        // No link in the address and no saved session to restore: reopen the last layout link (Home Screen launch).
+        if (typeof restored !== 'undefined' && restored) return;
+        var remembered = layitLinkRemembered();
+        if (!remembered) return;
+        m = [null, remembered];
+    }
     layitStore.setItem('layit_onboarded', '1');
     layitStore.setItem('layit_onboarding_seen', '1');
     var visited = getVisitedTabs();
@@ -14639,8 +14681,8 @@ function openLayoutLinkFromInput() {
     if (layitLinkApply(code) && el) el.value = '';
 }
 
-window.addEventListener('hashchange', layitLinkFromLocation);
-layitLinkFromLocation();
+window.addEventListener('hashchange', function() { layitLinkFromLocation(); });
+layitLinkFromLocation(true);
 
 // Auto-show on first launch
 if (!layitStore.getItem('layit_onboarded')) {
