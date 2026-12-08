@@ -4440,6 +4440,7 @@ function drawDetailView() {
         ctx.font = '12px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText('Tile size: ' + toFraction(tileW) + ' × ' + toFraction(tileH), size / 2, cy2 + tileMaxY * drawScale + 75);
+        try { window.layitGuideRec = { kind: 'voidonly', cx: cx2, cy: cy2, ds: drawScale, overlaps: voidOverlaps, tMinX: tileMinX, tMinY: tileMinY }; } catch (eG) {}
 
     } else if (isSimpleVoidNotch) {
         // SIMPLE VOID NOTCH CUT — clean L-shape display
@@ -4527,6 +4528,7 @@ function drawDetailView() {
             ctx.fillText(toFraction(voidNotch.h), 0, 0); ctx.restore();
         }
 
+        try { window.layitGuideRec = { kind: 'notch', corner: voidNotch.corner, w: voidNotch.w, h: voidNotch.h, nl: nl, nr: nr, nt: nt, nb: nb }; } catch (eG) {}
     } else if (pieceW < tileW - 0.1 || pieceH < tileH - 0.1 || isCutByVertexCount || voidNotch) {
         // EDGE CUT - tile is cut by wall edge
         // Show tile in un-rotated (flat) orientation for practical cutting
@@ -5078,6 +5080,7 @@ function drawDetailView() {
         }
         } // end cutComplexity !== 'simple'
 
+        try { window.layitGuideRec = { kind: 'edge', cx: cx, cy: cy, ds: drawScale, tv: tileVertsLocal, kept: cutPointsInches, marks: cutMarks, interior: interiorMarks, bounds: { minX: tMinXi, maxX: tMaxXi, minY: tMinYi, maxY: tMaxYi } }; } catch (eG) {}
         } catch(e) { console.error('EDGE CUT DETAIL ERROR:', e.message, e.stack); try { ctx.restore(); } catch(ee) {} ctx.setTransform(window.devicePixelRatio || 2, 0, 0, window.devicePixelRatio || 2, 0, 0); ctx.fillStyle='red'; ctx.font='14px sans-serif'; ctx.textAlign='center'; ctx.fillText('Error: '+e.message, size/2, size/2); }
     } else {
         // Full tile fallback
@@ -15570,6 +15573,474 @@ document.addEventListener('keydown', function(ev) {
 });
 
 window.addEventListener('resize', function() { if (layitTourActive) layitTourPlace(); });
+</script>
+<!-- LayIt measuring guide (animated overlay on the Tile Cut Detail panel) -->
+<script>
+/* ===== LayIt measuring guide v2 (animated overlay for the Tile Cut Detail panel) =====
+ * Purely additive. The original panel is drawn first, exactly as before. This only reads geometry that the
+ * panel recorded (window.layitGuideRec) and paints on a separate, pointer-transparent canvas above it.
+ * Nothing here changes a number, label, gate, lock rule or the cut tracking.
+ *
+ * v2: the guide plans the actual saw cuts (long through-cut first, then the short cut), measures only the marks a
+ * cut needs (dashed dimension lines), then draws that cut as a solid line. The panel's other labels are dimmed
+ * (by an overlay, never by editing the panel) while the steps play.
+ */
+(function () {
+    'use strict';
+    var G = { model: null, sig: '', t0: 0, raf: 0, canvas: null, bar: null, running: false, reduce: false, dpr: 1, placeKey: '' };
+    try { G.reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) {}
+
+    var COL = { dim: '#6A1B9A', halo: 'rgba(255,255,255,0.96)', cut: '#D50000', point: '#FF6F00' };
+    var DUR = { dim: 1.1, dimshort: 0.7, dimdot: 0.7, xy: 1.1, point: 0.8, cut: 1.2 };
+    var HOLD = 2.2, DIM_ALPHA = 0.55, MIN_ARROW_IN = 0.5;
+
+    function dist(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
+    function lerp(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]; }
+    function ease(t) { t = Math.max(0, Math.min(1, t)); return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
+    function fl(x) { return (typeof formatLength === 'function') ? formatLength(x) : String(x); }
+    function fr(x) { return (typeof toFraction === 'function') ? toFraction(x) : String(x); }
+    function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+    // ---------- shared step constructors ----------
+    // a "group" is one physical saw cut: its measurements, then the cut line itself
+    function pre(g, n) { return n > 1 ? 'Cut ' + (g + 1) + ' of ' + n + ' \u00b7 ' : ''; }
+    function dimStep(g, n, R, M, nrm, label, ds) {
+        var short = dist(R, M) < MIN_ARROW_IN * ds;
+        return { type: short ? 'dimshort' : 'dim', g: g, from: R, to: M, n: nrm, label: label, mpt: M,
+                 cap: pre(g, n) + 'Measure ' + label + ' along this edge from this corner' };
+    }
+    function dotStep(g, n, p, first) {
+        return { type: 'dimdot', g: g, p: p, mpt: p, cap: pre(g, n) + (first ? 'This cut line starts exactly on this corner' : 'This cut line ends exactly on this corner') };
+    }
+    function xyStep(g, n, from, to, label, text, ds) {
+        var short = dist(from, to) < MIN_ARROW_IN * ds;
+        return { type: short ? 'xyshort' : 'xy', g: g, from: from, to: to, label: label, mpt: to, cap: pre(g, n) + 'Measure ' + label + ' ' + text };
+    }
+    function finish(m) {
+        var t = 0;
+        m.steps.forEach(function (s) { s.t0 = t; s.dur = DUR[s.type === 'xyshort' ? 'dimshort' : s.type] || 1; t += s.dur; });
+        m.total = t; m.loop = t + HOLD;
+        return m;
+    }
+
+    // ---------- tile edge (cut-detail "edge" panel) ----------
+    function buildEdge(r) {
+        var ds = r.ds, cx = r.cx, cy = r.cy, tv = r.tv, kept = r.kept, B = r.bounds;
+        if (!kept || kept.length < 3 || !tv || tv.length < 3) return null;
+        function S(p) { return [cx + p.x * ds, cy + p.y * ds]; }
+        function edgeIdx(p, tol) {
+            for (var j = 0; j < tv.length; j++) { var a = tv[j], b = tv[(j + 1) % tv.length]; if (isPointOnSegment(p.x, p.y, a.x, a.y, b.x, b.y, tol)) return j; }
+            return -1;
+        }
+        function keptHas(v) { for (var q = 0; q < kept.length; q++) if (Math.abs(kept[q].x - v.x) < 0.15 && Math.abs(kept[q].y - v.y) < 0.15) return true; return false; }
+        var cen = { x: 0, y: 0 }; tv.forEach(function (v) { cen.x += v.x / tv.length; cen.y += v.y / tv.length; });
+        function outward(j) {
+            var a = tv[j], b = tv[(j + 1) % tv.length], dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy) || 1;
+            var nx = dy / L, ny = -dx / L, mx = (a.x + b.x) / 2 - cen.x, my = (a.y + b.y) / 2 - cen.y;
+            if (nx * mx + ny * my < 0) { nx = -nx; ny = -ny; }
+            return [nx, ny];
+        }
+        // kept-polygon edges that are not on an original tile edge = cut edges
+        var n = kept.length, isCut = [];
+        for (var i = 0; i < n; i++) {
+            var p1 = kept[i], p2 = kept[(i + 1) % n], onOrig = false;
+            for (var j = 0; j < tv.length; j++) {
+                var a = tv[j], b = tv[(j + 1) % tv.length];
+                if (isPointOnSegment(p1.x, p1.y, a.x, a.y, b.x, b.y, 0.03) && isPointOnSegment(p2.x, p2.y, a.x, a.y, b.x, b.y, 0.03)) { onOrig = true; break; }
+            }
+            isCut.push(!onOrig);
+        }
+        if (isCut.indexOf(true) < 0) return null;
+        var start = 0;
+        if (isCut.indexOf(false) >= 0) { for (var s0 = 0; s0 < n; s0++) { if (isCut[s0] && !isCut[(s0 - 1 + n) % n]) { start = s0; break; } } }
+        var chains = [], cur = null;
+        for (var k = 0; k < n; k++) {
+            var idx = (start + k) % n;
+            if (isCut[idx]) { if (!cur) { cur = [kept[idx]]; chains.push(cur); } cur.push(kept[(idx + 1) % n]); } else cur = null;
+        }
+        var area = 0; for (var ai = 0; ai < n; ai++) { var u = kept[ai], w = kept[(ai + 1) % n]; area += u.x * w.y - w.x * u.y; }
+
+        // measuring info for a point that lies on a tile edge: reference corner -> mark, using the panel's own numbers when it has them
+        function markFor(p) {
+            var best = null, bd = 0.5;
+            for (var m = 0; m < r.marks.length; m++) {
+                var mk = r.marks[m]; if (mk.isWallCorner) continue;
+                var d = Math.hypot(mk.point.x - p.x, mk.point.y - p.y);
+                if (d < bd) { bd = d; best = mk; }
+            }
+            if (best) {
+                var c = best.keptCorner || (best.distFromCorner1 <= best.distFromCorner2 ? best.corner1 : best.corner2);
+                return { R: S(c), M: S(best.point), dist: best.keptDist, n: outward(best.edgeIndex) };
+            }
+            var ei = edgeIdx(p, 0.3); if (ei < 0) return null;
+            var a = tv[ei], b = tv[(ei + 1) % tv.length];
+            var da = Math.hypot(p.x - a.x, p.y - a.y), db = Math.hypot(p.x - b.x, p.y - b.y);
+            var useA = (keptHas(a) && !keptHas(b)) ? true : (keptHas(b) && !keptHas(a)) ? false : da <= db;
+            var cc = useA ? a : b;
+            return { R: S(cc), M: S(p), dist: useA ? da : db, n: outward(ei) };
+        }
+        function interiorFor(p) {
+            for (var m = 0; m < (r.interior || []).length; m++) { var im = r.interior[m]; if (Math.hypot(im.point.x - p.x, im.point.y - p.y) < 0.5) return im; }
+            var fl_ = p.x - B.minX, fr_ = B.maxX - p.x, ft = p.y - B.minY, fb = B.maxY - p.y;
+            return { point: p, xDist: Math.min(fl_, fr_), xFromLeft: fl_ <= fr_, yDist: Math.min(ft, fb), yFromTop: ft <= fb };
+        }
+        // first place the ray from a through c leaves the tile (beyond c)
+        function exitPoint(a, c) {
+            var dx = c.x - a.x, dy = c.y - a.y, bestT = Infinity, hit = null;
+            for (var j = 0; j < tv.length; j++) {
+                var e1 = tv[j], e2 = tv[(j + 1) % tv.length], ex = e2.x - e1.x, ey = e2.y - e1.y;
+                var den = dx * ey - dy * ex; if (Math.abs(den) < 1e-9) continue;
+                var t = ((e1.x - a.x) * ey - (e1.y - a.y) * ex) / den, u = ((e1.x - a.x) * dy - (e1.y - a.y) * dx) / den;
+                if (u < -1e-6 || u > 1 + 1e-6 || t <= 1.0001) continue;
+                if (t < bestT) { bestT = t; hit = { x: a.x + dx * t, y: a.y + dy * t }; }
+            }
+            return hit;
+        }
+        function len(a, b) { return Math.hypot(b.x - a.x, b.y - a.y); }
+
+        var steps = [], cuts = [];
+        // 1. plan the physical cuts for every chain of cut edges
+        chains.forEach(function (ch) {
+            // fold tiny segments (< 1/2") into their neighbour by dropping an inner vertex
+            var guard = 0;
+            while (ch.length > 2 && guard++ < 10) {
+                var ti = -1; for (var q = 0; q < ch.length - 1; q++) if (len(ch[q], ch[q + 1]) < MIN_ARROW_IN) { ti = q; break; }
+                if (ti < 0) break;
+                // keep the chain's end points; otherwise drop the vertex that is not on a tile edge
+                var drop = (ti === 0) ? 1 : (ti + 1 === ch.length - 1) ? ti : (edgeIdx(ch[ti], 0.3) < 0 ? ti : ti + 1);
+                ch.splice(drop, 1);
+            }
+            var tot = 0; for (var z = 0; z < ch.length - 1; z++) tot += len(ch[z], ch[z + 1]);
+            if (tot < 0.2) return;
+            var P = ch.map(function (p) { return { p: p, edge: edgeIdx(p, 0.3) >= 0 }; });
+            if (P.length === 3 && !P[1].edge) {
+                // L / notch corner C: if C is a convex corner of the kept piece, the long cut simply runs on through the discard side
+                var q0 = ch[0], C = ch[1], q2 = ch[2];
+                var cross = (C.x - q0.x) * (q2.y - C.y) - (C.y - q0.y) * (q2.x - C.x);
+                var convex = (cross * area) > 0;
+                var longFirst = len(q0, C) >= len(C, q2);
+                var Pl = longFirst ? q0 : q2, Ps = longFirst ? q2 : q0;
+                var D = convex ? exitPoint(Pl, C) : null;
+                if (D) {
+                    cuts.push({ a: { p: Pl, edge: true }, b: { p: D, edge: true }, kind: 'through' });
+                    cuts.push({ a: { p: Ps, edge: true }, b: { p: C, join: true }, kind: 'stop' });
+                    return;
+                }
+                // reflex corner (a true notch): two stop cuts that meet at C
+                var cc = { p: C, edge: false };
+                var legs = [[Pl, cc], [Ps, cc]];
+                legs.forEach(function (lg) { cuts.push({ a: { p: lg[0], edge: true }, b: lg[1], kind: 'leg' }); });
+                return;
+            }
+            var segs = [];
+            for (var s = 0; s < P.length - 1; s++) segs.push({ a: P[s], b: P[s + 1], L: len(P[s].p, P[s + 1].p) });
+            segs.sort(function (x, y) { return y.L - x.L; });
+            segs.forEach(function (sg) { cuts.push({ a: sg.a, b: sg.b, kind: P.length === 2 ? 'single' : 'seg' }); });
+        });
+        if (!cuts.length) return null;
+
+        // 2. turn the plan into steps: each cut = (marks it still needs) then the solid cut line
+        var marked = [];
+        function isMarked(pt) { for (var i = 0; i < marked.length; i++) if (Math.hypot(marked[i].x - pt.x, marked[i].y - pt.y) < 0.05) return true; return false; }
+        var nC = cuts.length;
+        cuts.forEach(function (c, gi) {
+            [c.a, c.b].forEach(function (e, ei) {
+                if (e.join || isMarked(e.p)) return;
+                if (e.edge) {
+                    var mk = markFor(e.p); if (!mk) return;
+                    if (mk.dist < 1 / 32 || dist(mk.R, mk.M) < 3) steps.push(dotStep(gi, nC, mk.M, ei === 0));
+                    else steps.push(dimStep(gi, nC, mk.R, mk.M, mk.n, fl(mk.dist), ds));
+                } else {
+                    var im = interiorFor(e.p), P = S(e.p);
+                    var edgeX = cx + (im.xFromLeft ? B.minX : B.maxX) * ds, edgeY = cy + (im.yFromTop ? B.minY : B.maxY) * ds;
+                    steps.push(xyStep(gi, nC, [edgeX, P[1]], P, fl(im.xDist), 'in from the ' + (im.xFromLeft ? 'left' : 'right') + ' edge', ds));
+                    steps.push(xyStep(gi, nC, [P[0], edgeY], P, fl(im.yDist), im.yFromTop ? 'down from the top edge' : 'up from the bottom edge', ds));
+                    steps.push({ type: 'point', g: gi, p: P, cap: pre(gi, nC) + 'This is the corner point where the two cuts meet' });
+                }
+                marked.push(e.p);
+            });
+            var cap;
+            if (c.kind === 'through' && nC > 1) cap = 'Cut all the way through along the line between the marks';
+            else if (c.kind === 'stop') cap = 'Cut from this mark in to the first cut line, then stop';
+            else if (c.kind === 'leg') cap = 'Cut in to the corner point, then stop';
+            else if (c.kind === 'single') cap = 'Cut along the line between the marks';
+            else cap = (c.b.edge === false ? 'Cut in to the corner point, then stop' : 'Cut along the line between the marks');
+            steps.push({ type: 'cut', g: gi, from: S(c.a.p), to: S(c.b.p), cap: pre(gi, nC) + cap });
+        });
+        return finish({ kind: 'edge', steps: steps, groups: nC });
+    }
+
+    // ---------- notch panels (corner notch in the panel's own coordinates) ----------
+    function notchPath(corner, nl, nr, nt, nb) {
+        if (corner === 'top-left') return [[nl, nb], [nr, nb], [nr, nt]];
+        if (corner === 'top-right') return [[nr, nb], [nl, nb], [nl, nt]];
+        if (corner === 'bottom-left') return [[nl, nt], [nr, nt], [nr, nb]];
+        return [[nr, nt], [nl, nt], [nl, nb]];
+    }
+    function notchSteps(P0, C, P2, w, h, corner, ds, g0) {
+        var left = corner.indexOf('left') >= 0, top = corner.indexOf('top') >= 0;
+        var wl = fr(w), hl = fr(h), steps = [];
+        // the longer leg is cut first; its two numbers also place the corner point
+        var firstIsW = dist(P0, C) >= dist(P2, C);
+        steps.push(xyStep(g0, 2, P0, C, wl, 'in from the ' + (left ? 'left' : 'right') + ' edge', ds));
+        steps.push(xyStep(g0, 2, P2, C, hl, top ? 'down from the top edge' : 'up from the bottom edge', ds));
+        steps.push({ type: 'point', g: g0, p: C, cap: pre(g0, 2) + 'This is the corner point where the two cuts meet' });
+        var first = firstIsW ? [P0, C] : [P2, C], second = firstIsW ? [P2, C] : [P0, C];
+        steps.push({ type: 'cut', g: g0, from: first[0], to: first[1], cap: pre(g0, 2) + 'Cut in to the corner point, then stop' });
+        steps.push({ type: 'cut', g: g0 + 1, from: second[0], to: second[1], cap: pre(g0 + 1, 2) + 'Cut in to the same corner point' });
+        return steps;
+    }
+    function buildNotch(r) {
+        var pth = notchPath(r.corner, r.nl, r.nr, r.nt, r.nb);
+        var ds = r.ds || 20;
+        return finish({ kind: 'notch', steps: notchSteps(pth[0], pth[1], pth[2], r.w, r.h, r.corner, ds, 0), groups: 2 });
+    }
+    function buildVoidOnly(r) {
+        var steps = [], g = 0;
+        (r.overlaps || []).forEach(function (vo) {
+            var nl = r.cx + vo.l * r.ds, nr = r.cx + vo.r * r.ds, nt = r.cy + vo.t * r.ds, nb = r.cy + vo.b * r.ds;
+            if (vo.corner !== 'interior') {
+                var pth = notchPath(vo.corner, nl, nr, nt, nb);
+                steps = steps.concat(notchSteps(pth[0], pth[1], pth[2], vo.w, vo.h, vo.corner, r.ds, g));
+                g += 2;
+            } else {
+                var L = fl(vo.l - r.tMinX), T = fl(vo.t - r.tMinY);
+                steps.push(xyStep(g, 1, [r.cx + r.tMinX * r.ds, (nt + nb) / 2], [nl, (nt + nb) / 2], L, 'in from the left edge', r.ds));
+                steps.push(xyStep(g, 1, [(nl + nr) / 2, r.cy + r.tMinY * r.ds], [(nl + nr) / 2, nt], T, 'down from the top edge', r.ds));
+                var c = [[nl, nt], [nr, nt], [nr, nb], [nl, nb], [nl, nt]];
+                for (var i = 0; i < 4; i++) steps.push({ type: 'cut', g: g, from: c[i], to: c[i + 1], cap: 'Cut side ' + (i + 1) + ' of 4 around the opening' });
+                g += 1;
+            }
+        });
+        return finish({ kind: 'voidonly', steps: steps, groups: g });
+    }
+
+    function build(rec) {
+        try {
+            var m = rec.kind === 'edge' ? buildEdge(rec) : rec.kind === 'notch' ? buildNotch(rec) : rec.kind === 'voidonly' ? buildVoidOnly(rec) : null;
+            return (m && m.steps.length) ? m : null;
+        } catch (e) { try { console.error('guide build', e); } catch (e2) {} return null; }
+    }
+
+    // ---------- DOM (absolute, outside the panel's layout flow) ----------
+    function ensureDom() {
+        var host = document.getElementById('detailOverlay');
+        if (!host) return false;
+        if (!G.canvas) {
+            var c = document.createElement('canvas');
+            c.id = 'layitGuideCanvas'; c.setAttribute('aria-hidden', 'true');
+            c.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none;z-index:2;display:none;';
+            host.appendChild(c); G.canvas = c;
+            var bar = document.createElement('div');
+            bar.id = 'layitGuideBar'; bar.setAttribute('role', 'status');
+            bar.style.cssText = 'position:absolute;z-index:3;display:none;box-sizing:border-box;padding:8px 10px;min-height:48px;border-radius:12px;background:rgba(15,23,42,0.96);border:1px solid rgba(171,71,188,0.7);color:#fff;font:600 14px/1.3 -apple-system,Helvetica,Arial,sans-serif;align-items:center;gap:10px;';
+            bar.innerHTML = '<div id="layitGuideText" style="flex:1;min-width:0;"></div><button id="layitGuideReplay" type="button" aria-label="Replay measuring guide" style="flex:none;width:auto;margin:0;border:0;border-radius:10px;background:#7B1FA2;color:#fff;font:700 13px -apple-system,Helvetica,Arial,sans-serif;padding:8px 12px;letter-spacing:0;">&#8635; Replay</button>';
+            host.appendChild(bar); G.bar = bar;
+            bar.querySelector('#layitGuideReplay').addEventListener('click', function (e) { e.stopPropagation(); G.t0 = performance.now(); if (!G.running) start(); });
+        }
+        return true;
+    }
+    function place() {
+        var dc = document.getElementById('detailCanvas');
+        if (!dc || !G.canvas) return null;
+        var r = dc.getBoundingClientRect(), host = document.getElementById('detailOverlay').getBoundingClientRect();
+        var dpr = Math.min(window.devicePixelRatio || 2, 3), w = Math.round(r.width), h = Math.round(r.height);
+        if (G.canvas.width !== w * dpr || G.canvas.height !== h * dpr) { G.canvas.width = w * dpr; G.canvas.height = h * dpr; }
+        var key = [r.left - host.left, r.top - host.top, w, h, r.bottom - host.top].join('|');
+        if (G.placeKey !== key) {
+            G.placeKey = key;
+            G.canvas.style.left = (r.left - host.left) + 'px'; G.canvas.style.top = (r.top - host.top) + 'px';
+            G.canvas.style.width = w + 'px'; G.canvas.style.height = h + 'px';
+            G.bar.style.left = (r.left - host.left) + 'px'; G.bar.style.width = w + 'px';
+            G.bar.style.top = (r.bottom - host.top + 8) + 'px';
+        }
+        G.dpr = dpr;
+        return { w: w, h: h, k: w / 400 };
+    }
+
+    // ---------- drawing ----------
+    function head(ctx, tip, from, size) {
+        var a = Math.atan2(tip[1] - from[1], tip[0] - from[0]);
+        ctx.beginPath(); ctx.moveTo(tip[0], tip[1]);
+        ctx.lineTo(tip[0] - size * Math.cos(a - 0.45), tip[1] - size * Math.sin(a - 0.45));
+        ctx.lineTo(tip[0] - size * Math.cos(a + 0.45), tip[1] - size * Math.sin(a + 0.45));
+        ctx.closePath();
+    }
+    function tick(ctx, p, dx, dy, nx, ny, z, len) { // diagonal architectural tick
+        var tx = (dx + nx), ty = (dy + ny), L = Math.hypot(tx, ty) || 1; tx = tx / L * len / z; ty = ty / L * len / z;
+        ctx.beginPath(); ctx.moveTo(p[0] - tx, p[1] - ty); ctx.lineTo(p[0] + tx, p[1] + ty); ctx.stroke();
+    }
+    function chip(ctx, p, label, z, alpha) {
+        ctx.save(); ctx.globalAlpha = alpha;
+        ctx.font = '700 ' + (13 / z) + 'px -apple-system,Helvetica,Arial,sans-serif';
+        var tw = ctx.measureText(label).width, pw = tw + 12 / z, ph = 20 / z, x = p[0] - pw / 2, y = p[1] - ph / 2, rr = 7 / z;
+        ctx.beginPath(); ctx.moveTo(x + rr, y); ctx.arcTo(x + pw, y, x + pw, y + ph, rr); ctx.arcTo(x + pw, y + ph, x, y + ph, rr); ctx.arcTo(x, y + ph, x, y, rr); ctx.arcTo(x, y, x + pw, y, rr); ctx.closePath();
+        ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = COL.dim; ctx.lineWidth = 1.5 / z; ctx.setLineDash([]); ctx.stroke();
+        ctx.fillStyle = COL.dim; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(label, p[0], p[1] + 0.5 / z);
+        ctx.restore();
+    }
+    function dashed(ctx, z) { ctx.setLineDash([7 / z, 5 / z]); }
+    // a dimension line along a tile edge: extension lines, dashed measuring line with arrow + ticks, number chip
+    function drawDim(ctx, s, prog, z, alpha, short) {
+        var off = 13 / z, nx = s.n[0], ny = s.n[1];
+        var R = [s.from[0] + nx * off, s.from[1] + ny * off], M = [s.to[0] + nx * off, s.to[1] + ny * off];
+        var d = [M[0] - R[0], M[1] - R[1]], L = Math.hypot(d[0], d[1]) || 1, dx = d[0] / L, dy = d[1] / L;
+        var tip = short ? M : lerp(R, M, prog);
+        ctx.save(); ctx.globalAlpha = alpha; ctx.lineCap = 'round';
+        // extension lines from the edge to the dimension line (thin, solid)
+        ctx.strokeStyle = COL.dim; ctx.lineWidth = 1.5 / z; ctx.setLineDash([]);
+        ctx.beginPath(); ctx.moveTo(s.from[0] + nx * 2 / z, s.from[1] + ny * 2 / z); ctx.lineTo(R[0] + nx * 5 / z, R[1] + ny * 5 / z);
+        if (short || prog > 0.85) { ctx.moveTo(s.to[0] + nx * 2 / z, s.to[1] + ny * 2 / z); ctx.lineTo(M[0] + nx * 5 / z, M[1] + ny * 5 / z); }
+        ctx.stroke();
+        if (!short) {
+            ctx.strokeStyle = COL.halo; ctx.lineWidth = 5 / z; dashed(ctx, z); ctx.beginPath(); ctx.moveTo(R[0], R[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke();
+            ctx.strokeStyle = COL.dim; ctx.lineWidth = 2.5 / z; ctx.beginPath(); ctx.moveTo(R[0], R[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke();
+            ctx.setLineDash([]);
+            if (prog > 0.03) { ctx.fillStyle = COL.dim; head(ctx, tip, R, 11 / z); ctx.fill(); }
+        }
+        ctx.strokeStyle = COL.dim; ctx.lineWidth = 2.5 / z;
+        tick(ctx, R, dx, dy, nx, ny, z, 6);
+        if (short || prog > 0.97) tick(ctx, M, dx, dy, nx, ny, z, 6);
+        ctx.restore();
+        if (short || prog > 0.55) chip(ctx, [(R[0] + M[0]) / 2 + nx * 17 / z, (R[1] + M[1]) / 2 + ny * 17 / z], s.label, z, alpha * (short ? Math.min(1, prog * 2) : Math.min(1, (prog - 0.55) * 4)));
+    }
+    // an inside measurement (corner point, or niche edge) – same dashed look
+    function drawXY(ctx, s, prog, z, alpha, short) {
+        var d = [s.to[0] - s.from[0], s.to[1] - s.from[1]], L = Math.hypot(d[0], d[1]) || 1, dx = d[0] / L, dy = d[1] / L;
+        var tip = short ? s.to : lerp(s.from, s.to, prog), nx = -dy, ny = dx;
+        ctx.save(); ctx.globalAlpha = alpha; ctx.lineCap = 'round';
+        if (!short) {
+            ctx.strokeStyle = COL.halo; ctx.lineWidth = 5 / z; dashed(ctx, z); ctx.beginPath(); ctx.moveTo(s.from[0], s.from[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke();
+            ctx.strokeStyle = COL.dim; ctx.lineWidth = 2.5 / z; ctx.beginPath(); ctx.moveTo(s.from[0], s.from[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke();
+            ctx.setLineDash([]);
+            if (prog > 0.03) { ctx.fillStyle = COL.dim; head(ctx, tip, s.from, 11 / z); ctx.fill(); }
+        }
+        ctx.strokeStyle = COL.dim; ctx.lineWidth = 2.5 / z; ctx.setLineDash([]);
+        ctx.beginPath(); ctx.moveTo(s.from[0] - nx * 7 / z, s.from[1] - ny * 7 / z); ctx.lineTo(s.from[0] + nx * 7 / z, s.from[1] + ny * 7 / z); ctx.stroke();
+        if (short || prog > 0.97) { ctx.beginPath(); ctx.moveTo(s.to[0] - nx * 7 / z, s.to[1] - ny * 7 / z); ctx.lineTo(s.to[0] + nx * 7 / z, s.to[1] + ny * 7 / z); ctx.stroke(); }
+        ctx.restore();
+        if (short || prog > 0.55) {
+            var sgn = (ny > 0 || (ny === 0 && nx > 0)) ? -1 : 1; // chip goes above / left of the line
+            chip(ctx, [(s.from[0] + s.to[0]) / 2 + nx * sgn * 17 / z, (s.from[1] + s.to[1]) / 2 + ny * sgn * 17 / z], s.label, z, alpha * (short ? Math.min(1, prog * 2) : Math.min(1, (prog - 0.55) * 4)));
+        }
+    }
+    function drawMarkDot(ctx, p, z, alpha) {
+        ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = COL.dim; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2 / z;
+        ctx.beginPath(); ctx.arc(p[0], p[1], 4.5 / z, 0, 6.2832); ctx.fill(); ctx.stroke(); ctx.restore();
+    }
+    function drawCut(ctx, s, prog, z, alpha) {
+        var tip = lerp(s.from, s.to, prog);
+        ctx.save(); ctx.globalAlpha = alpha; ctx.lineCap = 'round'; ctx.setLineDash([]);
+        [[COL.halo, 9], [COL.cut, 5]].forEach(function (st) { ctx.strokeStyle = st[0]; ctx.lineWidth = st[1] / z; ctx.beginPath(); ctx.moveTo(s.from[0], s.from[1]); ctx.lineTo(tip[0], tip[1]); ctx.stroke(); });
+        if (prog < 1) { ctx.fillStyle = '#fff'; ctx.strokeStyle = COL.cut; ctx.lineWidth = 3 / z; ctx.beginPath(); ctx.arc(tip[0], tip[1], 6 / z, 0, 6.2832); ctx.fill(); ctx.stroke(); }
+        ctx.restore();
+    }
+    function drawPoint(ctx, p, t, z, alpha, pulse) {
+        ctx.save(); ctx.globalAlpha = alpha;
+        var r1 = (6 + 10 * (pulse !== undefined ? (pulse % 1) : t)) / z;
+        ctx.strokeStyle = COL.point; ctx.lineWidth = 3 / z; ctx.beginPath(); ctx.arc(p[0], p[1], r1, 0, 6.2832); ctx.stroke();
+        ctx.fillStyle = COL.point; ctx.strokeStyle = COL.halo; ctx.lineWidth = 2 / z; ctx.beginPath(); ctx.arc(p[0], p[1], 5.5 / z, 0, 6.2832); ctx.fill(); ctx.stroke(); ctx.restore();
+    }
+
+    function frame(now) {
+        G.raf = 0;
+        var host = document.getElementById('detailOverlay');
+        if (!G.model || !host || !host.classList.contains('active')) { stop(true); return; }
+        var geo = place(); if (!geo) return;
+        var m = G.model, ctx = G.canvas.getContext('2d');
+        var z = (typeof detailZoom === 'number' ? detailZoom : 1) || 1;
+        var px = typeof detailPanX === 'number' ? detailPanX : 0, py = typeof detailPanY === 'number' ? detailPanY : 0;
+        var t = G.reduce ? m.total + 1 : (G.freeze !== undefined ? G.freeze : ((now - G.t0) / 1000) % m.loop);
+        // 1. fade the panel's other labels (overlay only; the panel canvas itself is never touched)
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, G.canvas.width, G.canvas.height);
+        var dim = 0;
+        if (!G.reduce) dim = t < m.total ? DIM_ALPHA * Math.min(1, t / 0.35) : DIM_ALPHA * Math.max(0, 1 - (t - m.total) / 0.5);
+        if (dim > 0.01) { ctx.fillStyle = 'rgba(255,255,255,' + dim.toFixed(3) + ')'; ctx.fillRect(0, 0, G.canvas.width, G.canvas.height); }
+        // 2. guide drawing, same zoom/pan transform as the panel
+        ctx.setTransform(G.dpr * geo.k, 0, 0, G.dpr * geo.k, 0, 0);
+        var size = 400;
+        ctx.translate(px, py); ctx.translate(size / 2, size / 2); ctx.scale(z, z); ctx.translate(-size / 2, -size / 2);
+        var cur = -1, curG = -1;
+        for (var i = 0; i < m.steps.length; i++) { var st = m.steps[i]; if (t >= st.t0 && t < st.t0 + st.dur) { cur = i; curG = st.g; break; } }
+        var finished = G.reduce || t >= m.total;
+        if (!finished && cur < 0) { cur = 0; curG = m.steps[0].g; }
+        for (i = 0; i < m.steps.length; i++) {
+            var s = m.steps[i], local = G.reduce ? 2 : (t - s.t0) / s.dur;
+            if (local <= 0) continue;
+            var done = local >= 1, prog = ease(local);
+            var isMeasure = s.type === 'dim' || s.type === 'dimshort' || s.type === 'xy' || s.type === 'xyshort' || s.type === 'dimdot' || s.type === 'point';
+            // measuring helpers of earlier cuts disappear (their mark stays as a dot); the finished state shows only marks + cuts
+            var show = !finished ? (s.g === curG) : G.reduce;
+            if (isMeasure && s.mpt && (!show || (!G.reduce && s.g < curG && !finished))) drawMarkDot(ctx, s.mpt, z, 0.9);
+            if (isMeasure && !show) continue;
+            var a = done ? (G.reduce ? 1 : 0.75) : 1;
+            if (s.type === 'dim' || s.type === 'dimshort') { drawDim(ctx, s, done ? 1 : prog, z, a, s.type === 'dimshort'); if (done) drawMarkDot(ctx, s.mpt, z, 0.95); }
+            else if (s.type === 'xy' || s.type === 'xyshort') { drawXY(ctx, s, done ? 1 : prog, z, a, s.type === 'xyshort'); if (done) drawMarkDot(ctx, s.mpt, z, 0.95); }
+            else if (s.type === 'dimdot') drawPoint(ctx, s.p, Math.min(1, local), z, done ? 0.7 : 1, done ? undefined : t * 1.2);
+            else if (s.type === 'point') drawPoint(ctx, s.p, Math.min(1, local), z, done ? 0.7 : 1, done ? undefined : t * 1.2);
+            else if (s.type === 'cut') drawCut(ctx, s, done ? 1 : prog, z, 1);
+        }
+        // caption
+        var txt = document.getElementById('layitGuideText');
+        if (G.reduce) {
+            var lines = []; m.steps.forEach(function (s) { if (lines.indexOf(s.cap) < 0) lines.push(s.cap); });
+            if (txt.getAttribute('data-k') !== 'static') { txt.innerHTML = lines.map(function (l) { return '<div>' + esc(l) + '</div>'; }).join(''); txt.setAttribute('data-k', 'static'); }
+            return;
+        }
+        var shown = cur >= 0 ? cur : m.steps.length - 1, key = String(shown);
+        if (txt.getAttribute('data-k') !== key) {
+            txt.setAttribute('data-k', key);
+            txt.innerHTML = '<span style="opacity:.65;font-weight:700;margin-right:6px;">' + (shown + 1) + '/' + m.steps.length + '</span>' + esc(m.steps[shown].cap);
+        }
+        G.raf = requestAnimationFrame(frame);
+    }
+
+    function start() {
+        if (!ensureDom()) return;
+        G.running = true; G.t0 = performance.now();
+        G.canvas.style.display = 'block'; G.bar.style.display = 'flex';
+        G.bar.querySelector('#layitGuideReplay').style.display = G.reduce ? 'none' : '';
+        document.getElementById('layitGuideText').removeAttribute('data-k');
+        if (!G.raf) G.raf = requestAnimationFrame(frame);
+    }
+    function stop(clear) {
+        G.running = false;
+        if (G.raf) { cancelAnimationFrame(G.raf); G.raf = 0; }
+        if (G.canvas) { G.canvas.style.display = 'none'; }
+        if (G.bar) G.bar.style.display = 'none';
+        if (clear) { G.model = null; G.sig = ''; }
+    }
+
+    // Called after each drawDetailView(): start (or keep) the animation for what the panel just drew.
+    window.layitGuideShow = function (rec) {
+        try {
+            if (!rec) { stop(true); return; }
+            var m = build(rec);
+            if (!m) { stop(true); return; }
+            var sig = JSON.stringify(m.steps.map(function (s) { return [s.type, s.from || s.p, s.to, s.label]; }), function (k, v) { return typeof v === 'number' ? Math.round(v * 10) / 10 : v; });
+            var open = document.getElementById('detailOverlay').classList.contains('active');
+            if (sig === G.sig && G.running) { G.model = m; return; } // zoom/pan redraw: keep playing
+            G.model = m; G.sig = sig;
+            if (open) start();
+            else { var tries = 0; (function wait() { if (document.getElementById('detailOverlay').classList.contains('active')) start(); else if (tries++ < 20) setTimeout(wait, 30); })(); }
+        } catch (e) { try { console.error('guide', e); } catch (e2) {} }
+    };
+    window.layitGuideSeek = function (t) { G.freeze = t; };
+    window.layitGuideDebug = function () { return G.model; };
+    window.layitGuideHide = function () { try { stop(true); } catch (e) {} };
+})();
+
+(function () {
+    var orig = window.drawDetailView;
+    if (typeof orig !== 'function') return;
+    window.drawDetailView = function () {
+        window.layitGuideRec = null;
+        var ret = orig.apply(this, arguments);
+        try { var rec = window.layitGuideRec; window.layitGuideRec = null; window.layitGuideShow(rec); } catch (e) {}
+        return ret;
+    };
+})();
 </script>
 <script>
 try {
